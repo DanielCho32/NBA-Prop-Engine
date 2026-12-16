@@ -1,4 +1,4 @@
-.PHONY: install install-dev lint test spike odds-log ingest-smoke ingest-bulk ingest-all consolidate stage-a stage-b stage-c stage-d api app
+.PHONY: install install-dev lint test spike odds-log ingest-smoke ingest-bulk ingest-all consolidate stage-a stage-b stage-c stage-d api app paper-bet paper-grade
 
 PYTHON := .venv/bin/python
 PIP := .venv/bin/pip
@@ -53,3 +53,9 @@ api:
 
 app:
 	OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 .venv/bin/streamlit run app/streamlit_app.py
+
+paper-bet:
+	OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 $(PYTHON) scripts/paper_bet.py
+
+paper-grade:
+	$(PYTHON) scripts/paper_grade.py

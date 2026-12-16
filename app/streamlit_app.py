@@ -12,6 +12,7 @@ Views (per DESIGN.md):
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,14 @@ from nba_sgp.api.main import EngineState
 from nba_sgp.copula import solve_implied_correlation
 from nba_sgp.copula.sgp_copula import gaussian_copula_joint_over_prob
 from nba_sgp.evaluation.metrics import nb_params_from_mean_alpha
+from nba_sgp.paper_trading.ledger import (
+    PaperBetRecord,
+    append_paper_bets,
+    compute_ev_pct,
+    fractional_kelly_units,
+    load_ledger,
+    summarize_ledger,
+)
 
 st.set_page_config(
     page_title="NBA Lineup-Aware Prop & SGP Pricing Engine",
@@ -209,6 +218,63 @@ def main() -> None:
         )
         st.plotly_chart(fig_shap, use_container_width=True)
 
+        # 1-Click Paper Bet Logger for Standalone Props
+        with st.expander(f"Log Paper Bet for {sel_name} (Auto-Graded Next Morning via `make paper-grade`)"):
+            pb1, pb2, pb3, pb4, pb5 = st.columns(5)
+            with pb1:
+                pb_stat = st.selectbox("Stat", ["pts", "ast"], key="pb_single_stat")
+            with pb2:
+                pb_side = st.selectbox("Side", ["over", "under"], key="pb_single_side")
+            with pb3:
+                pb_line = st.number_input(
+                    "Sportsbook Line",
+                    min_value=0.5,
+                    max_value=60.5,
+                    value=float(p0[f"fair_line_{pb_stat}"]),
+                    step=1.0,
+                    key="pb_single_line",
+                )
+            with pb4:
+                pb_amer = st.number_input("American Odds", value=-110.0, step=5.0, key="pb_single_odds")
+            with pb5:
+                pb_date = st.date_input("Game Date", value=date.today(), key="pb_single_date")
+
+            pb_dec = american_to_decimal(pb_amer)
+            r_pb, pr_pb = nb_params_from_mean_alpha(
+                np.array([float(p0[f"mu_{pb_stat}"])]), np.array([float(p0[f"alpha_{pb_stat}"])])
+            )
+            p_over_pb = float(np.clip(1.0 - nbinom.cdf(np.floor(pb_line), r_pb[0], pr_pb[0]), 1e-4, 1.0 - 1e-4))
+            mod_p_pb = p_over_pb if pb_side == "over" else (1.0 - p_over_pb)
+            ev_pb = compute_ev_pct(mod_p_pb, pb_dec)
+            kelly_pb = fractional_kelly_units(mod_p_pb, pb_dec)
+
+            st.caption(
+                f"Model Prob: **{mod_p_pb:.1%}** | Implied Prob: **{1/pb_dec:.1%}** | "
+                f"EV: **{ev_pb:+.2f}%** | Quarter-Kelly Stake: **{kelly_pb:.2f}u**"
+            )
+            if st.button("Log Standalone Paper Bet", key="btn_log_single"):
+                rec = PaperBetRecord(
+                    game_date=pb_date,
+                    source="streamlit_manual",
+                    bet_type="single",
+                    player_a_id=int(p0["player_id"]),
+                    player_a_name=str(p0["player_name"]),
+                    team_a=str(p0["team_tricode"]),
+                    stat_a=pb_stat,  # type: ignore[arg-type]
+                    side_a=pb_side,  # type: ignore[arg-type]
+                    line_a=pb_line,
+                    decimal_odds=pb_dec,
+                    model_prob=round(mod_p_pb, 4),
+                    book_implied_prob=round(1.0 / pb_dec, 4),
+                    ev_pct=ev_pb,
+                    kelly_stake_units=kelly_pb,
+                )
+                added = append_paper_bets([rec])
+                if added:
+                    st.success(f"Logged {sel_name} {pb_side.upper()} {pb_line} {pb_stat.upper()} ({pb_amer:+.0f})!")
+                else:
+                    st.info("This exact bet was already logged for today.")
+
     # =========================================================================
     # TAB 2: SGP CORRELATION & DISPERSION DESK
     # =========================================================================
@@ -295,6 +361,38 @@ def main() -> None:
         fig_hm.add_hline(y=line_b, line_dash="dash", line_color="red")
         st.plotly_chart(fig_hm, use_container_width=True)
 
+        # 1-Click Paper Bet Logger for 2-Leg SGPs
+        sgp_date = st.date_input("SGP Game Date", value=date.today(), key="pb_sgp_date")
+        if st.button("Log 2-Leg SGP Paper Bet", key="btn_log_sgp"):
+            kelly_sgp = fractional_kelly_units(fair_joint, dec_odds)
+            rec_sgp = PaperBetRecord(
+                game_date=sgp_date,
+                source="streamlit_manual",
+                bet_type="sgp_2leg",
+                player_a_id=int(row_a["player_id"]),
+                player_a_name=str(row_a["player_name"]),
+                team_a=str(row_a["team_tricode"]),
+                stat_a=sa,  # type: ignore[arg-type]
+                side_a="over",
+                line_a=line_a,
+                player_b_id=int(row_b["player_id"]),
+                player_b_name=str(row_b["player_name"]),
+                team_b=str(row_b["team_tricode"]),
+                stat_b=sb,  # type: ignore[arg-type]
+                side_b="over",
+                line_b=line_b,
+                decimal_odds=dec_odds,
+                model_prob=round(fair_joint, 4),
+                book_implied_prob=round(1.0 / dec_odds, 4),
+                ev_pct=round(ev_pct, 2),
+                kelly_stake_units=kelly_sgp,
+            )
+            added = append_paper_bets([rec_sgp])
+            if added:
+                st.success(f"Logged 2-Leg SGP ({pa_name} O{line_a} {sa.upper()} + {pb_name} O{line_b} {sb.upper()})!")
+            else:
+                st.info("This exact SGP was already logged for today.")
+
     # =========================================================================
     # TAB 3: RECENCY TRAP SCANNER & MODEL CARD
     # =========================================================================
@@ -334,6 +432,58 @@ def main() -> None:
             d_data = json.loads((pdir / "stage_d_benchmarks.json").read_text())
             st.markdown("**Stage D — Lineup-Conditioned Copula vs. Independence (`2026–27` Test)**")
             st.dataframe(pd.DataFrame(d_data.get("test_metrics", [])), use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.subheader("Paper-Trading Financial Ledger & Equity Curve")
+        ledger_df = load_ledger()
+        if ledger_df.empty:
+            st.info(
+                "No paper bets logged yet. Log a bet in Tab 1 or Tab 2 (or run `make paper-bet`), "
+                "then run `make paper-grade` the next morning to auto-grade against official NBA box scores."
+            )
+        else:
+            summ = summarize_ledger(ledger_df)
+            pm1, pm2, pm3, pm4, pm5 = st.columns(5)
+            pm1.metric("Total / Pending", f"{summ.total_bets} / {summ.pending_bets}")
+            pm2.metric("Record (Win %)", f"{summ.wins}-{summ.losses} ({summ.win_rate:.1%})")
+            pm3.metric("Flat 1u PnL (ROI)", f"{summ.flat_pnl:+.2f}u ({summ.flat_roi_pct:+.1f}%)")
+            pm4.metric("1/4-Kelly PnL", f"{summ.kelly_pnl:+.2f}u ({summ.kelly_roi_pct:+.1f}%)")
+            brier_str = (
+                f"{summ.model_brier:.4f} vs {summ.book_brier:.4f}"
+                if summ.model_brier is not None and summ.book_brier is not None
+                else "Pending"
+            )
+            pm5.metric("Brier (Model vs Book)", brier_str)
+
+            graded_df = ledger_df[ledger_df["status"].isin(["WIN", "LOSS"])].copy()
+            if not graded_df.empty:
+                graded_df["cum_flat_pnl"] = graded_df["pnl_flat_units"].cumsum()
+                graded_df["cum_kelly_pnl"] = graded_df["pnl_kelly_units"].cumsum()
+                fig_eq = px.line(
+                    graded_df.reset_index(drop=True),
+                    y=["cum_flat_pnl", "cum_kelly_pnl"],
+                    labels={"index": "Settled Bet #", "value": "Cumulative Units"},
+                    title="Paper-Trading Equity Curve (Flat 1-Unit vs. Quarter-Kelly)",
+                )
+                st.plotly_chart(fig_eq, use_container_width=True)
+
+            show_cols = [
+                "game_date",
+                "bet_type",
+                "player_a_name",
+                "stat_a",
+                "side_a",
+                "line_a",
+                "player_b_name",
+                "decimal_odds",
+                "model_prob",
+                "ev_pct",
+                "kelly_stake_units",
+                "status",
+                "actual_a",
+                "pnl_flat_units",
+            ]
+            st.dataframe(ledger_df[show_cols].tail(50), use_container_width=True, hide_index=True)
 
 
 if __name__ == "__main__":
