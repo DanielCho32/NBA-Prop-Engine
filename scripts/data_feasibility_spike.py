@@ -195,7 +195,7 @@ def reconstruct_stints_from_pbp(
 
 
 def main() -> None:
-    print(f"=== NBA API Feasibility Spike ===")
+    print("=== NBA API Feasibility Spike ===")
     print(f"nba_api version: {nba_api.__version__}")
 
     # 1. Check GravityLeaders availability

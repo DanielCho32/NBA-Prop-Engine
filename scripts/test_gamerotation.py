@@ -6,9 +6,8 @@ import time
 from collections import defaultdict
 
 import pandas as pd
-from nba_api.stats.endpoints import BoxScoreAdvancedV3, GameRotation
-
 from data_feasibility_spike import parse_box_minutes
+from nba_api.stats.endpoints import BoxScoreAdvancedV3, GameRotation
 
 GAME_IDS = ["0022600367", "0022600366", "0022600356", "0022600358", "0022600363"]
 
@@ -35,7 +34,7 @@ def main() -> None:
         events = sorted(set(rot_df["IN_TIME_REAL"]).union(set(rot_df["OUT_TIME_REAL"])))
         bad_stints = 0
         total_stints = 0
-        for t0, t1 in zip(events[:-1], events[1:]):
+        for t0, t1 in zip(events[:-1], events[1:], strict=True):
             if t1 <= t0:
                 continue
             total_stints += 1
