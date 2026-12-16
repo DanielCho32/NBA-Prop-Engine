@@ -1,4 +1,4 @@
-.PHONY: install install-dev lint test spike odds-log ingest-smoke ingest-bulk ingest-all consolidate
+.PHONY: install install-dev lint test spike odds-log ingest-smoke ingest-bulk ingest-all consolidate stage-a
 
 PYTHON := .venv/bin/python
 PIP := .venv/bin/pip
@@ -35,3 +35,6 @@ ingest-all:
 
 consolidate:
 	$(PYTHON) scripts/ingest_nba.py --consolidate-only
+
+stage-a:
+	$(PYTHON) scripts/build_stage_a.py
