@@ -1,4 +1,4 @@
-.PHONY: install install-dev lint test spike odds-log ingest-smoke ingest-bulk ingest-all consolidate stage-a stage-b stage-c
+.PHONY: install install-dev lint test spike odds-log ingest-smoke ingest-bulk ingest-all consolidate stage-a stage-b stage-c stage-d api app
 
 PYTHON := .venv/bin/python
 PIP := .venv/bin/pip
@@ -44,3 +44,12 @@ stage-b:
 
 stage-c:
 	$(PYTHON) scripts/train_stage_c.py
+
+stage-d:
+	$(PYTHON) scripts/train_stage_d_copula.py
+
+api:
+	OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 .venv/bin/uvicorn nba_sgp.api.main:app --reload --port 8000
+
+app:
+	OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 .venv/bin/streamlit run app/streamlit_app.py

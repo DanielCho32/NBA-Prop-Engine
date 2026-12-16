@@ -119,10 +119,8 @@ class Tier2LightGBMModel:
         return mu, alpha
 
     def explain_row(self, row_df: pd.DataFrame) -> dict[str, float]:
-        """Compute SHAP feature attributions for a single player-game row (for UI waterfalls)."""
-        import shap
-
+        """Compute exact TreeSHAP feature attributions via LightGBM's native pred_contrib."""
         X = self._prep_X(row_df.iloc[[0]])
-        explainer = shap.TreeExplainer(self.model)
-        vals = explainer.shap_values(X)[0]
-        return {col: float(v) for col, v in zip(self.feature_cols, vals, strict=True)}
+        # LightGBM pred_contrib returns [shap_f1, ..., shap_fK, base_value]
+        contribs = self.model.predict(X, pred_contrib=True)[0][:-1]
+        return {col: float(v) for col, v in zip(self.feature_cols, contribs, strict=True)}
