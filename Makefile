@@ -1,4 +1,4 @@
-.PHONY: install install-dev lint test spike odds-log
+.PHONY: install install-dev lint test spike odds-log ingest-smoke ingest-bulk ingest-all consolidate
 
 PYTHON := .venv/bin/python
 PIP := .venv/bin/pip
@@ -23,3 +23,15 @@ spike:
 
 odds-log:
 	$(PYTHON) -m nba_sgp.ingestion.odds_logger
+
+ingest-smoke:
+	$(PYTHON) scripts/ingest_nba.py --seasons 2026-27 --limit 3
+
+ingest-bulk:
+	$(PYTHON) scripts/ingest_nba.py --seasons all --bulk-only
+
+ingest-all:
+	$(PYTHON) scripts/ingest_nba.py --seasons all
+
+consolidate:
+	$(PYTHON) scripts/ingest_nba.py --consolidate-only
