@@ -1,0 +1,47 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Data & model artifacts (stored locally, never committed)
+data/raw/
+data/processed/
+*.parquet
+*.feather
+*.csv
+*.pkl
+*.joblib
+*.pt
+*.pth
+*.onnx
+
+# MLflow local tracking
+mlruns/
+mlartifacts/
+mlflow.db
+
+# Secrets & environment variables
+.env
+.env.*
+!.env.example
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/
