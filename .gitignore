@@ -19,6 +19,7 @@ htmlcov/
 # Data & model artifacts (stored locally, never committed)
 data/raw/
 data/processed/
+data/paper_trading/
 *.parquet
 *.feather
 *.csv

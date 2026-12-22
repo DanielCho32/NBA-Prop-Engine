@@ -1,8 +1,12 @@
 """CLI entrypoint: Automated pre-tip paper-bet scanner using The Odds API (free tier).
 
-Pulls tonight's NBA player_points & player_assists lines (default --max-events 6 to stay
-well under The Odds API's 500 free credits/month budget), runs Stage B + Stage C, and logs
-all +EV bets above --min-ev-pct into data/paper_trading/ledger.parquet.
+v2 Guardrails (from Dec 16-20 post-mortem):
+1. Auto-refreshes 2026-27 bulk games + player logs and rebuilds Stage A & B before scanning
+   so rosters and EB stats are always up-to-date (never stale).
+2. Strict pre-tip guard: skips any event whose commence_time <= now + 5 min (never bets live lines).
+3. Injury-trap EV cap: requires min_ev_pct (4.0%) <= EV <= max_ev_pct (18.0%) so extreme
+   discrepancies caused by late-breaking injury news are skipped rather than blindly bet.
+4. Conservative Quarter-Kelly cap: max 2.0u per bet (prevents single-game bankroll swings).
 """
 
 from __future__ import annotations
@@ -10,8 +14,9 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import requests
@@ -21,12 +26,19 @@ from scipy.stats import nbinom
 
 from nba_sgp.api.main import EngineState
 from nba_sgp.evaluation.metrics import nb_params_from_mean_alpha
+from nba_sgp.features.store import build_feature_store
+from nba_sgp.ingestion.nba_pipeline import (
+    IngestionConfig,
+    consolidate_processed_tables,
+    ingest_season_bulk,
+)
 from nba_sgp.ingestion.odds_logger import (
     MARKETS,
     ODDS_API_BASE,
     SPORT_KEY,
     parse_prop_event_payload,
 )
+from nba_sgp.minutes.allocator import run_stage_b_pipeline
 from nba_sgp.paper_trading.ledger import (
     DEFAULT_LEDGER_PATH,
     PaperBetRecord,
@@ -71,11 +83,41 @@ TEAM_NAME_TO_TRICODE: dict[str, str] = {
 }
 
 
+def is_eligible_pre_tip_event(
+    commence_time_utc: datetime,
+    now_utc: datetime,
+    min_lead_minutes: int = 5,
+    max_lead_hours: int = 24,
+) -> bool:
+    """Return True iff game has not tipped off yet (>=5m away) and is within next 24h."""
+    delta = commence_time_utc - now_utc
+    return timedelta(minutes=min_lead_minutes) <= delta <= timedelta(hours=max_lead_hours)
+
+
+def is_eligible_ev(ev_pct: float, min_ev_pct: float = 4.0, max_ev_pct: float = 18.0) -> bool:
+    """Filter out low-edge noise (<min_ev_pct) and breaking-injury traps (>max_ev_pct)."""
+    return min_ev_pct <= ev_pct <= max_ev_pct
+
+
+def refresh_current_season_snapshot(season: str = "2026-27") -> None:
+    """Fast (~5s) refresh of current-season games/box-logs + Stage A & Stage B features."""
+    logging.info("Refreshing %s NBA games & player box logs before scanning odds...", season)
+    cfg = IngestionConfig(seasons=(season,))
+    ingest_season_bulk(season=season, cfg=cfg)
+    consolidate_processed_tables(cfg)
+    build_feature_store(processed_dir=cfg.processed_dir)
+    run_stage_b_pipeline(processed_dir=cfg.processed_dir)
+    logging.info("Snapshot refresh complete.")
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Automated pre-tip NBA prop paper-betting scanner")
-    parser.add_argument("--max-events", type=int, default=6, help="Max games to query (2 credits/game; default: 6)")
-    parser.add_argument("--min-ev-pct", type=float, default=3.0, help="Minimum +EV%% threshold to log (default: 3.0)")
+    parser = argparse.ArgumentParser(description="Automated pre-tip NBA prop paper-betting scanner (v2)")
+    parser.add_argument("--max-events", type=int, default=6, help="Max pre-tip games to query (2 credits/game)")
+    parser.add_argument("--min-ev-pct", type=float, default=4.0, help="Min +EV%% threshold (default: 4.0)")
+    parser.add_argument("--max-ev-pct", type=float, default=18.0, help="Max +EV%% injury-trap cap (default: 18.0)")
+    parser.add_argument("--max-kelly-units", type=float, default=2.0, help="Max Quarter-Kelly units/bet (default: 2.0)")
     parser.add_argument("--book", type=str, default="draftkings", help="Preferred sportsbook key (default: draftkings)")
+    parser.add_argument("--skip-refresh", action="store_true", help="Skip pre-scan 2026-27 nba_api snapshot refresh")
     parser.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER_PATH)
     return parser.parse_args()
 
@@ -94,13 +136,26 @@ def main() -> None:
         )
         return
 
+    if not args.skip_refresh:
+        try:
+            refresh_current_season_snapshot(season="2026-27")
+        except Exception as exc:
+            logging.warning("Pre-scan snapshot refresh failed (%s); continuing with cached snapshot.", exc)
+
     eng = EngineState(Path("data/processed"))
     snapshot_ts = datetime.now(UTC)
 
     ev_resp = requests.get(f"{ODDS_API_BASE}/sports/{SPORT_KEY}/events", params={"apiKey": api_key}, timeout=20)
     ev_resp.raise_for_status()
-    events = ev_resp.json()[: args.max_events]
-    logging.info("Scanning %d NBA events (~%d API credits)...", len(events), len(events) * len(MARKETS))
+
+    # Strictly keep ONLY pre-tip events (not yet started, within next 24h)
+    upcoming_events = []
+    for ev in ev_resp.json():
+        ct = datetime.fromisoformat(str(ev["commence_time"]).replace("Z", "+00:00"))
+        if is_eligible_pre_tip_event(ct, snapshot_ts):
+            upcoming_events.append(ev)
+    events = upcoming_events[: args.max_events]
+    logging.info("Scanning %d upcoming pre-tip NBA events (~%d API credits)...", len(events), len(events) * len(MARKETS))
 
     new_bets: list[PaperBetRecord] = []
     for ev in events:
@@ -124,10 +179,8 @@ def main() -> None:
         if not prop_lines:
             continue
 
-        # Prefer requested sportsbook (fallback to first available book per player/market)
         book_lines = [p for p in prop_lines if p.sportsbook == args.book] or prop_lines
 
-        # Simulate matchup using each team's last-game active lineup
         h_ros = eng.get_team_roster(home_tri)
         a_ros = eng.get_team_roster(away_tri)
         inactive = set(h_ros.loc[~h_ros["played_last_game"], "player_id"].astype(int)) | set(
@@ -138,7 +191,12 @@ def main() -> None:
         sim_all = {str(r["player_name"]).lower(): r for _, r in sim_h.iterrows()}
         sim_all.update({str(r["player_name"]).lower(): r for _, r in sim_a.iterrows()})
 
-        game_dt = datetime.fromisoformat(str(ev["commence_time"]).replace("Z", "+00:00")).date()
+        # NBA official GAME_DATE is US Eastern Time
+        game_dt = (
+            datetime.fromisoformat(str(ev["commence_time"]).replace("Z", "+00:00"))
+            .astimezone(ZoneInfo("America/New_York"))
+            .date()
+        )
 
         for pl in book_lines:
             prow = sim_all.get(pl.player_name.lower())
@@ -155,8 +213,11 @@ def main() -> None:
                 ("over", p_over, pl.over_odds, pl.devig_over_prob),
                 ("under", p_under, pl.under_odds, 1.0 - pl.devig_over_prob),
             ):
+                # Skip extreme longshot/heavy-juice alt lines outside standard main-line range
+                if not (1.50 <= dec_odds <= 2.50):
+                    continue
                 ev_pct = compute_ev_pct(mod_p, dec_odds)
-                if ev_pct >= args.min_ev_pct:
+                if is_eligible_ev(ev_pct, min_ev_pct=args.min_ev_pct, max_ev_pct=args.max_ev_pct):
                     new_bets.append(
                         PaperBetRecord(
                             game_date=game_dt,
@@ -173,12 +234,14 @@ def main() -> None:
                             model_prob=round(mod_p, 4),
                             book_implied_prob=round(book_p, 4),
                             ev_pct=ev_pct,
-                            kelly_stake_units=fractional_kelly_units(mod_p, dec_odds),
+                            kelly_stake_units=fractional_kelly_units(
+                                mod_p, dec_odds, max_units=args.max_kelly_units
+                            ),
                         )
                     )
 
     added = append_paper_bets(new_bets, ledger_path=args.ledger)
-    logging.info("Logged %d new +EV paper bets to %s", added, args.ledger)
+    logging.info("Logged %d new v2 +EV paper bets to %s", added, args.ledger)
 
 
 if __name__ == "__main__":

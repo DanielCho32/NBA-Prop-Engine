@@ -18,7 +18,7 @@ import torch
 
 from nba_sgp.evaluation.metrics import DistributionalMetrics, evaluate_nb_predictions
 from nba_sgp.features.empirical_bayes import TRAIN_SEASONS
-from nba_sgp.models.baseline import Tier1RateBaseline
+from nba_sgp.models.baseline import Tier1RateBaseline, fit_nb_dispersion_mle
 from nba_sgp.models.lgbm_model import LGBM_BASE_FEATURES, Tier2LightGBMModel
 from nba_sgp.models.pytorch_structural import Tier3PyTorchStructuralModel
 
@@ -112,6 +112,31 @@ def run_stage_c_ladder(processed_dir: Path = Path("data/processed")) -> list[Dis
         artifacts_dir / "tier3_scalers.joblib",
     )
 
+    # Calibrate ensemble NB dispersion directly via MLE on Val (2025-26) OOF predictions
+    # to prevent over-dispersion / artificial P(Under) skew on low-count Assists & Points.
+    t3_val = t3.predict_nb(val_df)
+    t2_val_pts, _ = t2_pts.predict_nb(val_df)
+    t2_val_ast, _ = t2_ast.predict_nb(val_df)
+    ens_val_pts = 0.5 * (t3_val["mu_pts"] + t2_val_pts)
+    ens_val_ast = 0.5 * (t3_val["mu_ast"] + t2_val_ast)
+    cal_alpha_pts = fit_nb_dispersion_mle(val_df["actual_pts"].to_numpy(), ens_val_pts)
+    cal_alpha_ast = fit_nb_dispersion_mle(val_df["actual_ast"].to_numpy(), ens_val_ast)
+    (artifacts_dir / "ensemble_calibration.json").write_text(
+        json.dumps(
+            {
+                "ens_alpha_pts": round(cal_alpha_pts, 5),
+                "ens_alpha_ast": round(cal_alpha_ast, 5),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    logger.info(
+        "Calibrated Ensemble NB dispersions on Val (2025-26): alpha_pts=%.4f, alpha_ast=%.4f",
+        cal_alpha_pts,
+        cal_alpha_ast,
+    )
+
     stage_c_pred_frames: list[pd.DataFrame] = []
     for split_name, sdf in (("Val (2025-26)", val_df), ("Test (2026-27)", test_df)):
         t3_out = t3.predict_nb(sdf)
@@ -134,7 +159,7 @@ def run_stage_c_ladder(processed_dir: Path = Path("data/processed")) -> list[Dis
             all_metrics.append(m)
             _log_metrics_to_mlflow(m, "stage_c_marginals", f"tier3_{target}_{split_name}")
 
-        # Save out-of-sample Stage C marginals (Tier 2 + Tier 3 + ensemble) for Stage D Copula
+        # Save out-of-sample Stage C marginals (Tier 2 + Tier 3 + calibrated ensemble)
         pred_frame = sdf[
             [
                 "game_id",
@@ -167,11 +192,10 @@ def run_stage_c_ladder(processed_dir: Path = Path("data/processed")) -> list[Dis
         pred_frame["t2_alpha_pts"] = t2_alpha_pts
         pred_frame["t2_mu_ast"] = t2_mu_ast
         pred_frame["t2_alpha_ast"] = t2_alpha_ast
-        # 50/50 blend of Structural PyTorch + LightGBM (often strongest calibrated marginal!)
         pred_frame["ens_mu_pts"] = 0.5 * (t3_out["mu_pts"] + t2_mu_pts)
-        pred_frame["ens_alpha_pts"] = 0.5 * (t3_out["alpha_pts"] + t2_alpha_pts)
+        pred_frame["ens_alpha_pts"] = cal_alpha_pts
         pred_frame["ens_mu_ast"] = 0.5 * (t3_out["mu_ast"] + t2_mu_ast)
-        pred_frame["ens_alpha_ast"] = 0.5 * (t3_out["alpha_ast"] + t2_alpha_ast)
+        pred_frame["ens_alpha_ast"] = cal_alpha_ast
         stage_c_pred_frames.append(pred_frame)
 
         for target, mu_col, a_col, max_k in (

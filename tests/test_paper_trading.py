@@ -128,3 +128,27 @@ def test_append_dedup_and_grade_singles_and_sgps(tmp_path: Path) -> None:
     assert summ.flat_pnl > 0.0
     assert summ.model_brier is not None and summ.book_brier is not None
     assert summ.model_brier < summ.book_brier
+
+
+def test_v2_pre_tip_and_ev_guardrails() -> None:
+    import sys
+    from datetime import UTC, datetime, timedelta
+
+    sys.path.insert(0, str(Path("scripts").resolve()))
+    from paper_bet import is_eligible_ev, is_eligible_pre_tip_event
+
+    now = datetime(2026, 12, 21, 23, 0, tzinfo=UTC)
+    # Already started -> rejected (no live in-game lines!)
+    assert not is_eligible_pre_tip_event(now - timedelta(minutes=10), now)
+    # Starting in 2 minutes -> rejected
+    assert not is_eligible_pre_tip_event(now + timedelta(minutes=2), now)
+    # Starting in 45 minutes -> eligible
+    assert is_eligible_pre_tip_event(now + timedelta(minutes=45), now)
+    # Starting in 48 hours -> rejected
+    assert not is_eligible_pre_tip_event(now + timedelta(hours=48), now)
+
+    # EV guardrails: 4% <= EV <= 18%
+    assert not is_eligible_ev(2.5)
+    assert is_eligible_ev(6.5)
+    assert is_eligible_ev(15.0)
+    assert not is_eligible_ev(35.0)  # Breaking-news injury trap rejected

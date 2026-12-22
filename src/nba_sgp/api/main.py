@@ -98,6 +98,15 @@ class EngineState:
         )
         self.t3.net.eval()
 
+        cal_path = artifacts / "ensemble_calibration.json"
+        if cal_path.exists():
+            cal = json.loads(cal_path.read_text(encoding="utf-8"))
+            self.cal_alpha_pts: float | None = float(cal["ens_alpha_pts"])
+            self.cal_alpha_ast: float | None = float(cal["ens_alpha_ast"])
+        else:
+            self.cal_alpha_pts = None
+            self.cal_alpha_ast = None
+
     def get_team_roster(self, tricode: str, top_n: int = 12) -> pd.DataFrame:
         sub = self.latest_players[self.latest_players["team_tricode"] == tricode.upper()].copy()
         if sub.empty:
@@ -147,9 +156,13 @@ class EngineState:
         t3_out = self.t3.predict_nb(alloc_df)
 
         alloc_df["mu_pts"] = 0.5 * (t2_mu_p + t3_out["mu_pts"])
-        alloc_df["alpha_pts"] = 0.5 * (t2_a_p + t3_out["alpha_pts"])
+        alloc_df["alpha_pts"] = (
+            self.cal_alpha_pts if self.cal_alpha_pts is not None else 0.5 * (t2_a_p + t3_out["alpha_pts"])
+        )
         alloc_df["mu_ast"] = 0.5 * (t2_mu_a + t3_out["mu_ast"])
-        alloc_df["alpha_ast"] = 0.5 * (t2_a_a + t3_out["alpha_ast"])
+        alloc_df["alpha_ast"] = (
+            self.cal_alpha_ast if self.cal_alpha_ast is not None else 0.5 * (t2_a_a + t3_out["alpha_ast"])
+        )
         alloc_df["usage_share"] = t3_out["usage_share"]
 
         # Compute exact closest 50/50 half-point O/U lines
