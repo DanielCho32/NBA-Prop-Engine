@@ -132,6 +132,18 @@ class EngineState:
         roster = self.get_team_roster(tricode)
         opp_roster = self.get_team_roster(opp_tricode)
         opp_def_val = float(opp_roster["opp_rim_deterrence"].mean()) if not opp_roster.empty else 0.0
+        opp_pace_val = float(opp_roster["team_eb_pace"].mean()) if "team_eb_pace" in opp_roster.columns else 99.0
+        opp_pts_all_val = (
+            float(opp_roster["opp_eb_pts_allowed"].mean())
+            if "opp_eb_pts_allowed" in opp_roster.columns
+            else 114.0
+        )
+        opp_def_rtg_val = (
+            float(opp_roster["opp_eb_def_rtg"].mean())
+            if "opp_eb_def_rtg" in opp_roster.columns
+            else 114.5
+        )
+        team_pace_val = float(roster["team_eb_pace"].mean()) if "team_eb_pace" in roster.columns else 99.0
 
         roster["game_id"] = f"SIM_{tricode}_{opp_tricode}"
         roster["is_home"] = is_home
@@ -139,6 +151,10 @@ class EngineState:
         roster["is_3in4"] = False
         roster["is_altitude"] = (tricode.upper() in {"DEN", "UTA"}) if is_home else (opp_tricode.upper() in {"DEN", "UTA"})
         roster["opp_rim_deterrence"] = opp_def_val
+        roster["opp_eb_pace"] = opp_pace_val
+        roster["matchup_pace_avg"] = 0.5 * (team_pace_val + opp_pace_val)
+        roster["opp_eb_pts_allowed"] = opp_pts_all_val
+        roster["opp_eb_def_rtg"] = opp_def_rtg_val
 
         active_mask = ~roster["player_id"].isin(inactive_ids).to_numpy()
         if active_mask.sum() < 5:

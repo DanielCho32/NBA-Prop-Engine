@@ -56,6 +56,11 @@ PLAYER_STRUCT_FEATURES: tuple[str, ...] = (
 )
 
 TEAM_CONTEXT_FEATURES: tuple[str, ...] = (
+    "team_eb_pace",
+    "opp_eb_pace",
+    "matchup_pace_avg",
+    "opp_eb_pts_allowed",
+    "opp_eb_def_rtg",
     "opp_rim_deterrence",
     "is_home",
     "is_b2b",

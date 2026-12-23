@@ -112,15 +112,16 @@ def run_stage_c_ladder(processed_dir: Path = Path("data/processed")) -> list[Dis
         artifacts_dir / "tier3_scalers.joblib",
     )
 
-    # Calibrate ensemble NB dispersion directly via MLE on Val (2025-26) OOF predictions
-    # to prevent over-dispersion / artificial P(Under) skew on low-count Assists & Points.
+    # Calibrate ensemble NB dispersion via MLE specifically on prop-eligible rotation players
+    # (pred_min_mean >= 20) in Val (2025-26) so low-minute 0-pt bench players do not inflate alpha_pts.
     t3_val = t3.predict_nb(val_df)
     t2_val_pts, _ = t2_pts.predict_nb(val_df)
     t2_val_ast, _ = t2_ast.predict_nb(val_df)
     ens_val_pts = 0.5 * (t3_val["mu_pts"] + t2_val_pts)
     ens_val_ast = 0.5 * (t3_val["mu_ast"] + t2_val_ast)
-    cal_alpha_pts = fit_nb_dispersion_mle(val_df["actual_pts"].to_numpy(), ens_val_pts)
-    cal_alpha_ast = fit_nb_dispersion_mle(val_df["actual_ast"].to_numpy(), ens_val_ast)
+    rot_mask = (val_df["pred_min_mean"] >= 20.0).to_numpy()
+    cal_alpha_pts = fit_nb_dispersion_mle(val_df["actual_pts"].to_numpy()[rot_mask], ens_val_pts[rot_mask])
+    cal_alpha_ast = fit_nb_dispersion_mle(val_df["actual_ast"].to_numpy()[rot_mask], ens_val_ast[rot_mask])
     (artifacts_dir / "ensemble_calibration.json").write_text(
         json.dumps(
             {

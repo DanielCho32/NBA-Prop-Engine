@@ -14,6 +14,8 @@ import pandas as pd
 from nba_sgp.models.baseline import fit_nb_dispersion_mle
 
 LGBM_BASE_FEATURES: tuple[str, ...] = (
+    "eb_expected_pts",
+    "eb_expected_ast",
     "pred_min_mean",
     "pred_min_std",
     "eb_min",
@@ -29,8 +31,6 @@ LGBM_BASE_FEATURES: tuple[str, ...] = (
     "eb_3p_pct",
     "eb_ft_pct",
     "eb_ts_pct",
-    "actual_pts_l5",
-    "eb_xpts_l5",
     "shooting_luck_l5",
     "shooting_luck_l10",
     "spacing_gravity_proxy",
@@ -38,6 +38,11 @@ LGBM_BASE_FEATURES: tuple[str, ...] = (
     "self_creation_idx",
     "fg3_rate",
     "ft_draw_rate",
+    "team_eb_pace",
+    "opp_eb_pace",
+    "matchup_pace_avg",
+    "opp_eb_pts_allowed",
+    "opp_eb_def_rtg",
     "opp_rim_deterrence",
     "playmaking_load",
     "teammate_cs_efg",
@@ -86,7 +91,16 @@ class Tier2LightGBMModel:
         self.alpha_eff: float = 0.12
 
     def _prep_X(self, df: pd.DataFrame) -> pd.DataFrame:
-        X = df[self.feature_cols].copy()
+        work = df.copy()
+        if "eb_expected_pts" not in work.columns:
+            work["eb_expected_pts"] = (
+                work["pred_min_mean"].astype(float) * work["eb_pts_36"].astype(float) / 36.0
+            )
+        if "eb_expected_ast" not in work.columns:
+            work["eb_expected_ast"] = (
+                work["pred_min_mean"].astype(float) * work["eb_ast_36"].astype(float) / 36.0
+            )
+        X = work[self.feature_cols].copy()
         for col in X.columns:
             X[col] = pd.to_numeric(X[col], errors="coerce").astype(float)
         return X

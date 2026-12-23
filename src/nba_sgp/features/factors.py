@@ -100,15 +100,16 @@ def compute_team_schedule_and_context(games_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def compute_opponent_defensive_profiles(player_box_df: pd.DataFrame, team_ctx_df: pd.DataFrame) -> pd.DataFrame:
-    """Compute strictly point-in-time opponent rim deterrence & opponent FTA drawn rate.
+    """Compute strictly point-in-time pace, defensive rating, rim deterrence & FTA drawn.
 
-    Aggregates team-game 2P% allowed, blocks, and FTA drawn from prior games (game_date < t).
+    All metrics use strictly prior games (game_date < t) via point_in_time_eb_ewma/ratio.
     """
     pb = player_box_df.copy()
     pb["fg2a"] = (pb["FGA"] - pb["FG3A"]).clip(lower=0.0)
     pb["fg2m"] = (pb["FGM"] - pb["FG3M"]).clip(lower=0.0)
+    # Standard Dean Oliver possession estimate per team-game
+    pb["poss_contrib"] = pb["FGA"] + 0.44 * pb["FTA"] - pb["OREB"] + pb["TOV"]
 
-    # Team offensive totals per game (used as opponent's defensive allowed totals)
     team_off = (
         pb.groupby(["GAME_ID", "TEAM_ID"], as_index=False)
         .agg(
@@ -117,35 +118,45 @@ def compute_opponent_defensive_profiles(player_box_df: pd.DataFrame, team_ctx_df
             team_blk=("BLK", "sum"),
             team_fta=("FTA", "sum"),
             team_fga=("FGA", "sum"),
+            team_pts=("PTS", "sum"),
+            team_poss=("poss_contrib", "sum"),
         )
         .rename(columns={"GAME_ID": "game_id", "TEAM_ID": "team_id"})
     )
 
-    # Merge onto team_ctx to get opponent's offensive stats allowed by team_id
     merged = team_ctx_df[["game_id", "game_date", "team_id", "opp_team_id"]].merge(
-        team_off[["game_id", "team_id", "team_blk", "team_fta", "team_fga"]],
+        team_off[["game_id", "team_id", "team_blk", "team_fta", "team_fga", "team_poss"]],
         on=["game_id", "team_id"],
         how="left",
     )
-    opp_off = team_off[["game_id", "team_id", "team_fg2a", "team_fg2m", "team_fta"]].rename(
+    opp_off = team_off[
+        ["game_id", "team_id", "team_fg2a", "team_fg2m", "team_fta", "team_pts", "team_poss"]
+    ].rename(
         columns={
             "team_id": "opp_team_id",
             "team_fg2a": "opp_fg2a_allowed",
             "team_fg2m": "opp_fg2m_allowed",
             "team_fta": "opp_fta_allowed",
+            "team_pts": "opp_pts_allowed",
+            "team_poss": "opp_poss_allowed",
         }
     )
     merged = merged.merge(opp_off, on=["game_id", "opp_team_id"], how="left")
     merged = merged.sort_values(["team_id", "game_date", "game_id"]).reset_index(drop=True)
 
-    # Point-in-time defensive profiles per team
     league_fg2_pct = 0.54
     league_blk_pg = 5.0
     league_fta_pg = 22.5
+    league_pace = 99.0
+    league_pts_pg = 114.0
+    league_def_rtg = 114.5
 
     fg2_allowed_list: list[float] = []
     blk_pg_list: list[float] = []
     fta_drawn_list: list[float] = []
+    team_pace_list: list[float] = []
+    pts_allowed_list: list[float] = []
+    def_rtg_list: list[float] = []
 
     for _, grp in merged.groupby("team_id", sort=False):
         fg2_allowed = point_in_time_eb_ratio(
@@ -153,32 +164,67 @@ def compute_opponent_defensive_profiles(player_box_df: pd.DataFrame, team_ctx_df
         )
         blk_pg = point_in_time_eb_ewma(grp["team_blk"], prior_mean=league_blk_pg, n0=10.0, halflife=20.0)
         fta_drawn = point_in_time_eb_ewma(grp["team_fta"], prior_mean=league_fta_pg, n0=10.0, halflife=20.0)
+        game_poss = 0.5 * (grp["team_poss"].fillna(league_pace) + grp["opp_poss_allowed"].fillna(league_pace))
+        t_pace = point_in_time_eb_ewma(game_poss, prior_mean=league_pace, n0=8.0, halflife=18.0)
+        pts_all = point_in_time_eb_ewma(grp["opp_pts_allowed"], prior_mean=league_pts_pg, n0=8.0, halflife=18.0)
+        d_rtg = point_in_time_eb_ratio(
+            grp["opp_pts_allowed"] * 100.0,
+            grp["opp_poss_allowed"].clip(lower=70.0),
+            prior_mean=league_def_rtg,
+            n0=800.0,
+            halflife=22.0,
+        )
 
         fg2_allowed_list.extend(fg2_allowed.tolist())
         blk_pg_list.extend(blk_pg.tolist())
         fta_drawn_list.extend(fta_drawn.tolist())
+        team_pace_list.extend(t_pace.tolist())
+        pts_allowed_list.extend(pts_all.tolist())
+        def_rtg_list.extend(d_rtg.tolist())
 
     merged["team_fg2_pct_allowed"] = fg2_allowed_list
     merged["team_blk_pg"] = blk_pg_list
     merged["team_fta_drawn_pg"] = fta_drawn_list
+    merged["team_eb_pace"] = team_pace_list
+    merged["team_pts_allowed_pg"] = pts_allowed_list
+    merged["team_def_rtg"] = def_rtg_list
 
-    # Rim deterrence score: positive when team suppresses opponent 2P% and records more blocks
     merged["rim_deterrence_score"] = (
         (league_fg2_pct - merged["team_fg2_pct_allowed"]) * 10.0
         + (merged["team_blk_pg"] - league_blk_pg) * 0.15
     )
     merged["fta_drawn_index"] = merged["team_fta_drawn_pg"] / league_fta_pg
 
-    # Return keyed by (game_id, opp_team_id) so players look up their OPPONENT's defense/FTA rate
-    return merged[
-        ["game_id", "team_id", "rim_deterrence_score", "fta_drawn_index"]
+    # Build matchup-level lookup keyed by (game_id, team_id) with both own pace & opponent pace/defense
+    opp_view = merged[
+        ["game_id", "team_id", "rim_deterrence_score", "fta_drawn_index", "team_eb_pace", "team_pts_allowed_pg", "team_def_rtg"]
     ].rename(
         columns={
             "team_id": "opp_team_id",
             "rim_deterrence_score": "opp_rim_deterrence",
             "fta_drawn_index": "opp_fta_drawn_index",
+            "team_eb_pace": "opp_eb_pace",
+            "team_pts_allowed_pg": "opp_eb_pts_allowed",
+            "team_def_rtg": "opp_eb_def_rtg",
         }
     )
+    out = merged[["game_id", "team_id", "opp_team_id", "team_eb_pace"]].merge(
+        opp_view, on=["game_id", "opp_team_id"], how="left"
+    )
+    out["matchup_pace_avg"] = 0.5 * (out["team_eb_pace"] + out["opp_eb_pace"].fillna(league_pace))
+    return out[
+        [
+            "game_id",
+            "team_id",
+            "team_eb_pace",
+            "opp_eb_pace",
+            "matchup_pace_avg",
+            "opp_eb_pts_allowed",
+            "opp_eb_def_rtg",
+            "opp_rim_deterrence",
+            "opp_fta_drawn_index",
+        ]
+    ]
 
 
 def compute_player_point_in_time_features(
@@ -320,7 +366,7 @@ def compute_player_point_in_time_features(
         "blowout_risk",
     ]
     df = df.merge(team_ctx_df[ctx_cols], on=["game_id", "team_id"], how="left")
-    df = df.merge(opp_def_df, on=["game_id", "opp_team_id"], how="left")
+    df = df.merge(opp_def_df, on=["game_id", "team_id"], how="left")
 
     # 3. Engineer the 9 custom basketball factors (strictly from pre-game EB features)
     fga_safe = df["eb_fga_36"].clip(lower=1.0)
