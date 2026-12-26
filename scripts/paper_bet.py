@@ -14,8 +14,10 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -110,6 +112,37 @@ def refresh_current_season_snapshot(season: str = "2026-27") -> None:
     logging.info("Snapshot refresh complete.")
 
 
+def _get_json_with_retry(
+    url: str,
+    params: dict[str, Any],
+    *,
+    timeout: int = 30,
+    max_retries: int = 3,
+) -> Any:
+    """HTTP GET JSON with exponential backoff so transient timeouts never skip a slate."""
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            resp = requests.get(url, params=params, timeout=timeout)
+            resp.raise_for_status()
+            return resp.json()
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt == max_retries - 1:
+                break
+            wait = 2.0 * (2**attempt)
+            logging.warning(
+                "Odds API request failed (attempt %d/%d): %s — retrying in %.0fs",
+                attempt + 1,
+                max_retries,
+                exc,
+                wait,
+            )
+            time.sleep(wait)
+    assert last_exc is not None
+    raise last_exc
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Automated pre-tip NBA prop paper-betting scanner (v2)")
     parser.add_argument("--max-events", type=int, default=6, help="Max pre-tip games to query (2 credits/game)")
@@ -145,12 +178,14 @@ def main() -> None:
     eng = EngineState(Path("data/processed"))
     snapshot_ts = datetime.now(UTC)
 
-    ev_resp = requests.get(f"{ODDS_API_BASE}/sports/{SPORT_KEY}/events", params={"apiKey": api_key}, timeout=20)
-    ev_resp.raise_for_status()
+    events_json = _get_json_with_retry(
+        f"{ODDS_API_BASE}/sports/{SPORT_KEY}/events",
+        params={"apiKey": api_key},
+    )
 
     # Strictly keep ONLY pre-tip events (not yet started, within next 24h)
     upcoming_events = []
-    for ev in ev_resp.json():
+    for ev in events_json:
         ct = datetime.fromisoformat(str(ev["commence_time"]).replace("Z", "+00:00"))
         if is_eligible_pre_tip_event(ct, snapshot_ts):
             upcoming_events.append(ev)
@@ -164,18 +199,20 @@ def main() -> None:
         if not home_tri or not away_tri:
             continue
 
-        odds_resp = requests.get(
-            f"{ODDS_API_BASE}/sports/{SPORT_KEY}/events/{ev['id']}/odds",
-            params={
-                "apiKey": api_key,
-                "regions": "us",
-                "markets": ",".join(MARKETS),
-                "oddsFormat": "decimal",
-            },
-            timeout=20,
-        )
-        odds_resp.raise_for_status()
-        prop_lines = parse_prop_event_payload(odds_resp.json(), snapshot_ts)
+        try:
+            odds_payload = _get_json_with_retry(
+                f"{ODDS_API_BASE}/sports/{SPORT_KEY}/events/{ev['id']}/odds",
+                params={
+                    "apiKey": api_key,
+                    "regions": "us",
+                    "markets": ",".join(MARKETS),
+                    "oddsFormat": "decimal",
+                },
+            )
+        except requests.RequestException as exc:
+            logging.warning("Skipping event %s after retries failed: %s", ev["id"], exc)
+            continue
+        prop_lines = parse_prop_event_payload(odds_payload, snapshot_ts)
         if not prop_lines:
             continue
 
