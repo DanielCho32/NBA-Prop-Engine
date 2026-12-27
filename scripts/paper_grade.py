@@ -12,6 +12,7 @@ from nba_api.stats.endpoints import LeagueGameLog
 from nba_sgp.paper_trading.ledger import (
     DEFAULT_LEDGER_PATH,
     grade_ledger_against_box_scores,
+    summarize_by_model,
     summarize_ledger,
 )
 
@@ -58,6 +59,11 @@ def main() -> None:
     print(f"Quarter-Kelly: PnL = {summary.kelly_pnl:+.2f}u on {summary.kelly_staked:.2f}u staked | ROI = {summary.kelly_roi_pct:+.2f}%")
     if summary.model_brier is not None and summary.book_brier is not None:
         print(f"Brier Score:  Model = {summary.model_brier:.5f} vs. Sportsbook = {summary.book_brier:.5f} (lower = better)")
+
+    lb = summarize_by_model(ledger)
+    if not lb.empty:
+        print("\n=== Champion-Challenger Model Leaderboard ===")
+        print(lb.to_string(index=False))
 
 
 if __name__ == "__main__":

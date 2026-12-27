@@ -14,6 +14,7 @@ from nba_sgp.paper_trading.ledger import (
     compute_ev_pct,
     fractional_kelly_units,
     grade_ledger_against_box_scores,
+    summarize_by_model,
     summarize_ledger,
 )
 
@@ -152,3 +153,37 @@ def test_v2_pre_tip_and_ev_guardrails() -> None:
     assert is_eligible_ev(6.5)
     assert is_eligible_ev(15.0)
     assert not is_eligible_ev(35.0)  # Breaking-news injury trap rejected
+
+
+def test_multi_model_arena_dedup_and_leaderboard(tmp_path: Path) -> None:
+    """Two different models can log the exact same player/line and appear separately on the leaderboard."""
+    ledger_path = tmp_path / "arena.parquet"
+    gdate = date(2026, 12, 27)
+    base_kwargs = {
+        "game_date": gdate,
+        "source": "auto_odds_api",
+        "bet_type": "single",
+        "player_a_id": 101,
+        "player_a_name": "Victor Wembanyama",
+        "team_a": "SAS",
+        "stat_a": "pts",
+        "side_a": "over",
+        "line_a": 30.5,
+        "decimal_odds": 1.91,
+        "book_implied_prob": 0.5236,
+        "ev_pct": 8.0,
+        "kelly_stake_units": 1.5,
+    }
+    b_ens = PaperBetRecord(model_id="v2.1_ensemble", model_prob=0.60, **base_kwargs)
+    b_t3 = PaperBetRecord(model_id="tier3_pytorch", model_prob=0.58, **base_kwargs)
+
+    assert append_paper_bets([b_ens, b_t3], ledger_path=ledger_path) == 2
+    assert append_paper_bets([b_ens], ledger_path=ledger_path) == 0
+
+    box_df = pd.DataFrame([{"GAME_DATE": "2026-12-27", "PLAYER_ID": 101, "MIN": 35.0, "PTS": 34, "AST": 4}])
+    graded, count = grade_ledger_against_box_scores(box_df, ledger_path=ledger_path)
+    assert count == 2
+
+    lb = summarize_by_model(graded)
+    assert set(lb["model_id"]) == {"v2.1_ensemble", "tier3_pytorch"}
+    assert (lb["win_rate_pct"] == 100.0).all()

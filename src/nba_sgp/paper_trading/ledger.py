@@ -21,6 +21,7 @@ class PaperBetRecord(BaseModel):
     bet_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
     logged_at_utc: datetime = Field(default_factory=lambda: datetime.now(UTC))
     game_date: date
+    model_id: str = "v2.1_ensemble"
     source: Literal["streamlit_manual", "auto_odds_api"]
     bet_type: Literal["single", "sgp_2leg"]
     sportsbook: str = "draftkings"
@@ -109,7 +110,12 @@ def compute_ev_pct(model_prob: float, decimal_odds: float) -> float:
 def load_ledger(ledger_path: Path = DEFAULT_LEDGER_PATH) -> pd.DataFrame:
     if not ledger_path.exists():
         return pd.DataFrame(columns=list(PaperBetRecord.model_fields.keys()))
-    return pd.read_parquet(ledger_path)
+    df = pd.read_parquet(ledger_path)
+    if "model_id" not in df.columns:
+        df["model_id"] = "v2.1_ensemble"
+    else:
+        df["model_id"] = df["model_id"].fillna("v2.1_ensemble")
+    return df
 
 
 def save_ledger(df: pd.DataFrame, ledger_path: Path = DEFAULT_LEDGER_PATH) -> None:
@@ -131,6 +137,7 @@ def append_paper_bets(
     if deduplicate and not existing.empty:
         dedup_keys = [
             "game_date",
+            "model_id",
             "bet_type",
             "player_a_id",
             "stat_a",
@@ -315,3 +322,38 @@ def summarize_ledger(ledger: pd.DataFrame) -> PaperTradingSummary:
         model_brier=model_brier,
         book_brier=book_brier,
     )
+
+
+def summarize_by_model(ledger: pd.DataFrame) -> pd.DataFrame:
+    """Build a Champion-Challenger leaderboard comparing all models in ledger.parquet."""
+    if ledger.empty:
+        return pd.DataFrame()
+    work = ledger.copy()
+    if "model_id" not in work.columns:
+        work["model_id"] = "v2.1_ensemble"
+
+    rows: list[dict] = []
+    for mid, grp in work.groupby("model_id", sort=True):
+        s = summarize_ledger(grp)
+        brier_edge = (
+            round(s.book_brier - s.model_brier, 5)
+            if s.model_brier is not None and s.book_brier is not None
+            else None
+        )
+        rows.append(
+            {
+                "model_id": str(mid),
+                "total_bets": s.total_bets,
+                "graded": s.graded_bets,
+                "pending": s.pending_bets,
+                "record": f"{s.wins}-{s.losses}",
+                "win_rate_pct": round(s.win_rate * 100.0, 1),
+                "flat_pnl_u": round(s.flat_pnl, 2),
+                "flat_roi_pct": s.flat_roi_pct,
+                "kelly_pnl_u": round(s.kelly_pnl, 2),
+                "model_brier": s.model_brier,
+                "book_brier": s.book_brier,
+                "brier_edge": brier_edge,
+            }
+        )
+    return pd.DataFrame(rows).sort_values("flat_roi_pct", ascending=False).reset_index(drop=True)

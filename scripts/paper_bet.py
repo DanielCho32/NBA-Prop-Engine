@@ -235,47 +235,60 @@ def main() -> None:
             .date()
         )
 
+        # Champion-Challenger Arena: score all 4 model architectures on the exact same lines (0 extra API credits)
+        arena_models: tuple[tuple[str, str], ...] = (
+            ("v2.1_ensemble", "mu"),
+            ("tier3_pytorch", "t3_mu"),
+            ("tier2_lgbm", "t2_mu"),
+            ("tier1_eb_ridge", "t1_mu"),
+        )
+
         for pl in book_lines:
             prow = sim_all.get(pl.player_name.lower())
             if prow is None:
                 continue
             stat = "pts" if pl.market == "player_points" else "ast"
-            r_nb, p_nb = nb_params_from_mean_alpha(
-                np.array([float(prow[f"mu_{stat}"])]), np.array([float(prow[f"alpha_{stat}"])])
-            )
-            p_over = float(np.clip(1.0 - nbinom.cdf(np.floor(pl.line), r_nb[0], p_nb[0]), 1e-4, 1.0 - 1e-4))
-            p_under = 1.0 - p_over
+            alpha_val = float(prow[f"alpha_{stat}"])
 
-            for side, mod_p, dec_odds, book_p in (
-                ("over", p_over, pl.over_odds, pl.devig_over_prob),
-                ("under", p_under, pl.under_odds, 1.0 - pl.devig_over_prob),
-            ):
-                # Skip extreme longshot/heavy-juice alt lines outside standard main-line range
-                if not (1.50 <= dec_odds <= 2.50):
-                    continue
-                ev_pct = compute_ev_pct(mod_p, dec_odds)
-                if is_eligible_ev(ev_pct, min_ev_pct=args.min_ev_pct, max_ev_pct=args.max_ev_pct):
-                    new_bets.append(
-                        PaperBetRecord(
-                            game_date=game_dt,
-                            source="auto_odds_api",
-                            bet_type="single",
-                            sportsbook=pl.sportsbook,
-                            player_a_id=int(prow["player_id"]),
-                            player_a_name=str(prow["player_name"]),
-                            team_a=str(prow["team_tricode"]),
-                            stat_a=stat,
-                            side_a=side,  # type: ignore[arg-type]
-                            line_a=pl.line,
-                            decimal_odds=dec_odds,
-                            model_prob=round(mod_p, 4),
-                            book_implied_prob=round(book_p, 4),
-                            ev_pct=ev_pct,
-                            kelly_stake_units=fractional_kelly_units(
-                                mod_p, dec_odds, max_units=args.max_kelly_units
-                            ),
+            for model_id, mu_prefix in arena_models:
+                mu_val = float(prow[f"{mu_prefix}_{stat}"])
+                r_nb, p_nb = nb_params_from_mean_alpha(np.array([mu_val]), np.array([alpha_val]))
+                p_over = float(
+                    np.clip(1.0 - nbinom.cdf(np.floor(pl.line), r_nb[0], p_nb[0]), 1e-4, 1.0 - 1e-4)
+                )
+                p_under = 1.0 - p_over
+
+                for side, mod_p, dec_odds, book_p in (
+                    ("over", p_over, pl.over_odds, pl.devig_over_prob),
+                    ("under", p_under, pl.under_odds, 1.0 - pl.devig_over_prob),
+                ):
+                    # Skip extreme longshot/heavy-juice alt lines outside standard main-line range
+                    if not (1.50 <= dec_odds <= 2.50):
+                        continue
+                    ev_pct = compute_ev_pct(mod_p, dec_odds)
+                    if is_eligible_ev(ev_pct, min_ev_pct=args.min_ev_pct, max_ev_pct=args.max_ev_pct):
+                        new_bets.append(
+                            PaperBetRecord(
+                                game_date=game_dt,
+                                model_id=model_id,
+                                source="auto_odds_api",
+                                bet_type="single",
+                                sportsbook=pl.sportsbook,
+                                player_a_id=int(prow["player_id"]),
+                                player_a_name=str(prow["player_name"]),
+                                team_a=str(prow["team_tricode"]),
+                                stat_a=stat,
+                                side_a=side,  # type: ignore[arg-type]
+                                line_a=pl.line,
+                                decimal_odds=dec_odds,
+                                model_prob=round(mod_p, 4),
+                                book_implied_prob=round(book_p, 4),
+                                ev_pct=ev_pct,
+                                kelly_stake_units=fractional_kelly_units(
+                                    mod_p, dec_odds, max_units=args.max_kelly_units
+                                ),
+                            )
                         )
-                    )
 
     added = append_paper_bets(new_bets, ledger_path=args.ledger)
     logging.info("Logged %d new v2 +EV paper bets to %s", added, args.ledger)

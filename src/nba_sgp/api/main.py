@@ -21,6 +21,7 @@ from nba_sgp.evaluation.metrics import nb_params_from_mean_alpha
 from nba_sgp.features.empirical_bayes import TRAIN_SEASONS
 from nba_sgp.minutes.allocator import ConstrainedMinutesAllocator
 from nba_sgp.minutes.overlap import PositionalOverlapMatrix
+from nba_sgp.models.baseline import Tier1RateBaseline
 from nba_sgp.models.lgbm_model import Tier2LightGBMModel
 from nba_sgp.models.pytorch_structural import (
     PLAYER_STRUCT_FEATURES,
@@ -70,9 +71,11 @@ class EngineState:
         # Fit overlap matrix W on all available 2026-27 stints for live matchup simulation
         self.overlap_matrix = PositionalOverlapMatrix.fit_from_stints(self.stints_df)
 
-        # Fit Stage B allocator on 2022-25 train split (takes <0.2s)
+        # Fit Stage B allocator and Tier 1 linear baseline on 2022-25 train split (<0.4s)
         train_df = self.features_df[self.features_df["season"].isin(TRAIN_SEASONS)]
         self.minutes_allocator = ConstrainedMinutesAllocator().fit(train_df)
+        self.t1_pts = Tier1RateBaseline(target="actual_pts").fit(train_df)
+        self.t1_ast = Tier1RateBaseline(target="actual_ast").fit(train_df)
 
         # Latest 2026-27 snapshot per player (most recent game_date per player)
         s27 = self.features_df[self.features_df["season"] == "2026-27"].copy()
@@ -166,10 +169,19 @@ class EngineState:
             overlap_matrix=self.overlap_matrix,
             target_total=240.0,
         )
-        # Stage C Tier 2 + Tier 3 ensemble predictions
+        # Stage C all 4 model tiers (Tier 1 Ridge, Tier 2 LightGBM, Tier 3 PyTorch, Ensemble)
+        t1_mu_p, _ = self.t1_pts.predict_nb(alloc_df)
+        t1_mu_a, _ = self.t1_ast.predict_nb(alloc_df)
         t2_mu_p, t2_a_p = self.t2_pts.predict_nb(alloc_df)
         t2_mu_a, t2_a_a = self.t2_ast.predict_nb(alloc_df)
         t3_out = self.t3.predict_nb(alloc_df)
+
+        alloc_df["t1_mu_pts"] = t1_mu_p
+        alloc_df["t1_mu_ast"] = t1_mu_a
+        alloc_df["t2_mu_pts"] = t2_mu_p
+        alloc_df["t2_mu_ast"] = t2_mu_a
+        alloc_df["t3_mu_pts"] = t3_out["mu_pts"]
+        alloc_df["t3_mu_ast"] = t3_out["mu_ast"]
 
         alloc_df["mu_pts"] = 0.5 * (t2_mu_p + t3_out["mu_pts"])
         alloc_df["alpha_pts"] = (

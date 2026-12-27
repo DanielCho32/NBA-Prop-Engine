@@ -33,8 +33,21 @@ from nba_sgp.paper_trading.ledger import (
     compute_ev_pct,
     fractional_kelly_units,
     load_ledger,
-    summarize_ledger,
+    summarize_by_model,
 )
+
+MODEL_COLORS: dict[str, str] = {
+    "v2.1_ensemble": "#00C896",  # Emerald Green (Champion)
+    "tier3_pytorch": "#3B82F6",  # Electric Blue (PyTorch Structural)
+    "tier2_lgbm": "#F59E0B",     # Amber Gold (LightGBM)
+    "tier1_eb_ridge": "#EF4444", # Coral Red (Linear Baseline)
+}
+MODEL_LABELS: dict[str, str] = {
+    "v2.1_ensemble": "v2.1 Ensemble (Champion)",
+    "tier3_pytorch": "Tier 3 PyTorch Structural",
+    "tier2_lgbm": "Tier 2 LightGBM",
+    "tier1_eb_ridge": "Tier 1 EB + Ridge (Baseline)",
+}
 
 st.set_page_config(
     page_title="NBA Lineup-Aware Prop & SGP Pricing Engine",
@@ -434,7 +447,7 @@ def main() -> None:
             st.dataframe(pd.DataFrame(d_data.get("test_metrics", [])), use_container_width=True, hide_index=True)
 
         st.divider()
-        st.subheader("Paper-Trading Financial Ledger & Equity Curve")
+        st.subheader("Paper-Trading Champion–Challenger Arena & Color-Coded Equity Curves")
         ledger_df = load_ledger()
         if ledger_df.empty:
             st.info(
@@ -442,39 +455,118 @@ def main() -> None:
                 "then run `make paper-grade` the next morning to auto-grade against official NBA box scores."
             )
         else:
-            summ = summarize_ledger(ledger_df)
-            pm1, pm2, pm3, pm4, pm5 = st.columns(5)
-            pm1.metric("Total / Pending", f"{summ.total_bets} / {summ.pending_bets}")
-            pm2.metric("Record (Win %)", f"{summ.wins}-{summ.losses} ({summ.win_rate:.1%})")
-            pm3.metric("Flat 1u PnL (ROI)", f"{summ.flat_pnl:+.2f}u ({summ.flat_roi_pct:+.1f}%)")
-            pm4.metric("1/4-Kelly PnL", f"{summ.kelly_pnl:+.2f}u ({summ.kelly_roi_pct:+.1f}%)")
-            brier_str = (
-                f"{summ.model_brier:.4f} vs {summ.book_brier:.4f}"
-                if summ.model_brier is not None and summ.book_brier is not None
-                else "Pending"
-            )
-            pm5.metric("Brier (Model vs Book)", brier_str)
+            # Leaderboard across all competing models
+            lb_df = summarize_by_model(ledger_df)
+            if not lb_df.empty:
+                st.markdown("**Champion–Challenger Model Leaderboard (Apples-to-Apples on Same DraftKings Lines)**")
+                st.dataframe(
+                    lb_df.rename(
+                        columns={
+                            "model_id": "Model",
+                            "total_bets": "Total",
+                            "graded": "Graded",
+                            "pending": "Pending",
+                            "record": "Record",
+                            "win_rate_pct": "Win %",
+                            "flat_pnl_u": "Flat PnL (u)",
+                            "flat_roi_pct": "Flat ROI %",
+                            "kelly_pnl_u": "1/4-Kelly PnL (u)",
+                            "model_brier": "Model Brier",
+                            "book_brier": "Book Brier",
+                            "brier_edge": "Brier Edge (+ = Better)",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
             graded_df = ledger_df[ledger_df["status"].isin(["WIN", "LOSS"])].copy()
             if not graded_df.empty:
-                graded_df["cum_flat_pnl"] = graded_df["pnl_flat_units"].cumsum()
-                graded_df["cum_kelly_pnl"] = graded_df["pnl_kelly_units"].cumsum()
-                fig_eq = px.line(
-                    graded_df.reset_index(drop=True),
-                    y=["cum_flat_pnl", "cum_kelly_pnl"],
-                    labels={"index": "Settled Bet #", "value": "Cumulative Units"},
-                    title="Paper-Trading Equity Curve (Flat 1-Unit vs. Quarter-Kelly)",
+                pnl_mode = st.radio(
+                    "Equity Curve Mode",
+                    ["Flat 1-Unit PnL", "Quarter-Kelly PnL"],
+                    horizontal=True,
+                    key="arena_pnl_mode",
+                )
+                pnl_col = "pnl_flat_units" if pnl_mode == "Flat 1-Unit PnL" else "pnl_kelly_units"
+
+                fig_eq = go.Figure()
+                for mid in sorted(graded_df["model_id"].unique().tolist()):
+                    sub = graded_df[graded_df["model_id"] == mid].sort_values(
+                        ["game_date", "logged_at_utc"]
+                    ).reset_index(drop=True)
+                    cum_pnl = sub[pnl_col].cumsum()
+                    color = MODEL_COLORS.get(mid, "#A855F7")
+                    label = MODEL_LABELS.get(mid, mid)
+                    fig_eq.add_trace(
+                        go.Scatter(
+                            x=list(range(1, len(sub) + 1)),
+                            y=cum_pnl,
+                            mode="lines+markers",
+                            name=label,
+                            line={"color": color, "width": 3 if mid == "v2.1_ensemble" else 2},
+                            marker={"size": 4, "color": color},
+                        )
+                    )
+                fig_eq.add_hline(y=0.0, line_dash="dash", line_color="gray", opacity=0.7)
+                fig_eq.update_layout(
+                    title=f"Multi-Model Color-Coded Equity Curve ({pnl_mode})",
+                    xaxis_title="Settled Bet # (Per Model)",
+                    yaxis_title="Cumulative Units",
+                    legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0},
+                    height=420,
                 )
                 st.plotly_chart(fig_eq, use_container_width=True)
 
+                # Side-by-side color-coded ROI % and Brier Edge bars
+                if len(lb_df) > 0:
+                    bc1, bc2 = st.columns(2)
+                    colors_list = [MODEL_COLORS.get(m, "#A855F7") for m in lb_df["model_id"]]
+                    labels_list = [MODEL_LABELS.get(m, m) for m in lb_df["model_id"]]
+                    with bc1:
+                        fig_roi = go.Figure(
+                            go.Bar(
+                                x=labels_list,
+                                y=lb_df["flat_roi_pct"],
+                                marker_color=colors_list,
+                                text=[f"{v:+.1f}%" for v in lb_df["flat_roi_pct"]],
+                                textposition="outside",
+                            )
+                        )
+                        fig_roi.add_hline(y=0.0, line_dash="dash", line_color="gray")
+                        fig_roi.update_layout(title="Flat 1-Unit ROI % by Model", yaxis_title="ROI (%)", height=340)
+                        st.plotly_chart(fig_roi, use_container_width=True)
+                    with bc2:
+                        b_vals = lb_df["brier_edge"].fillna(0.0)
+                        fig_br = go.Figure(
+                            go.Bar(
+                                x=labels_list,
+                                y=b_vals,
+                                marker_color=colors_list,
+                                text=[f"{v:+.4f}" for v in b_vals],
+                                textposition="outside",
+                            )
+                        )
+                        fig_br.add_hline(y=0.0, line_dash="dash", line_color="gray")
+                        fig_br.update_layout(
+                            title="Brier Edge vs. DraftKings (+ = Beats Book)",
+                            yaxis_title="Book Brier − Model Brier",
+                            height=340,
+                        )
+                        st.plotly_chart(fig_br, use_container_width=True)
+
+            # Filterable recent bets table
+            model_opts = ["All Models"] + sorted(ledger_df["model_id"].unique().tolist())
+            sel_model = st.selectbox("Filter Recent Bets by Model", model_opts, key="ledger_model_filter")
+            view_df = ledger_df if sel_model == "All Models" else ledger_df[ledger_df["model_id"] == sel_model]
             show_cols = [
                 "game_date",
+                "model_id",
                 "bet_type",
                 "player_a_name",
                 "stat_a",
                 "side_a",
                 "line_a",
-                "player_b_name",
                 "decimal_odds",
                 "model_prob",
                 "ev_pct",
@@ -483,7 +575,7 @@ def main() -> None:
                 "actual_a",
                 "pnl_flat_units",
             ]
-            st.dataframe(ledger_df[show_cols].tail(50), use_container_width=True, hide_index=True)
+            st.dataframe(view_df[show_cols].tail(60), use_container_width=True, hide_index=True)
 
 
 if __name__ == "__main__":
