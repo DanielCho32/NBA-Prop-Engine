@@ -37,16 +37,20 @@ from nba_sgp.paper_trading.ledger import (
 )
 
 MODEL_COLORS: dict[str, str] = {
-    "v2.1_ensemble": "#00C896",  # Emerald Green (Champion)
-    "tier3_pytorch": "#3B82F6",  # Electric Blue (PyTorch Structural)
-    "tier2_lgbm": "#F59E0B",     # Amber Gold (LightGBM)
-    "tier1_eb_ridge": "#EF4444", # Coral Red (Linear Baseline)
+    "v2.1_ensemble": "#00C896",    # Emerald Green (Champion)
+    "tier3_pytorch": "#3B82F6",    # Electric Blue (PyTorch Structural)
+    "tier2_lgbm": "#F59E0B",       # Amber Gold (LightGBM)
+    "tier1_eb_ridge": "#EF4444",   # Coral Red (Linear Baseline)
+    "v2.0_wide_alpha": "#A855F7",  # Purple (Previous v2.0 Wide Dispersion)
+    "v1_archived": "#94A3B8",      # Slate Gray (Archived v1 Stale Baseline)
 }
 MODEL_LABELS: dict[str, str] = {
     "v2.1_ensemble": "v2.1 Ensemble (Champion)",
     "tier3_pytorch": "Tier 3 PyTorch Structural",
     "tier2_lgbm": "Tier 2 LightGBM",
     "tier1_eb_ridge": "Tier 1 EB + Ridge (Baseline)",
+    "v2.0_wide_alpha": "v2.0 Wide-Alpha (Prev)",
+    "v1_archived": "v1 Archived (Stale Baseline)",
 }
 
 st.set_page_config(
@@ -449,6 +453,17 @@ def main() -> None:
         st.divider()
         st.subheader("Paper-Trading Champion–Challenger Arena & Color-Coded Equity Curves")
         ledger_df = load_ledger()
+        v1_path = Path("data/paper_trading/ledger_v1_stale.parquet")
+        if v1_path.exists():
+            show_v1 = st.checkbox(
+                "Include Archived v1 Stale Baseline (Dec 16–20, 332 bets)",
+                value=False,
+                key="show_v1_baseline",
+            )
+            if show_v1:
+                v1_df = pd.read_parquet(v1_path)
+                v1_df["model_id"] = "v1_archived"
+                ledger_df = pd.concat([v1_df, ledger_df], ignore_index=True)
         if ledger_df.empty:
             st.info(
                 "No paper bets logged yet. Log a bet in Tab 1 or Tab 2 (or run `make paper-bet`), "

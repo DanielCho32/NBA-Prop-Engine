@@ -235,12 +235,15 @@ def main() -> None:
             .date()
         )
 
-        # Champion-Challenger Arena: score all 4 model architectures on the exact same lines (0 extra API credits)
-        arena_models: tuple[tuple[str, str], ...] = (
-            ("v2.1_ensemble", "mu"),
-            ("tier3_pytorch", "t3_mu"),
-            ("tier2_lgbm", "t2_mu"),
-            ("tier1_eb_ridge", "t1_mu"),
+        # Champion-Challenger Arena: score all 5 models (4 v2.1 tiers + previous v2.0 wide-alpha)
+        # on the exact same pre-tip DraftKings lines (0 extra Odds API credits).
+        # Format: (model_id, mu_prefix, alpha_pts_override, alpha_ast_override)
+        arena_models: tuple[tuple[str, str, float | None, float | None], ...] = (
+            ("v2.1_ensemble", "mu", None, None),
+            ("tier3_pytorch", "t3_mu", None, None),
+            ("tier2_lgbm", "t2_mu", None, None),
+            ("tier1_eb_ridge", "t1_mu", None, None),
+            ("v2.0_wide_alpha", "mu", 0.3034, 0.08918),
         )
 
         for pl in book_lines:
@@ -248,10 +251,15 @@ def main() -> None:
             if prow is None:
                 continue
             stat = "pts" if pl.market == "player_points" else "ast"
-            alpha_val = float(prow[f"alpha_{stat}"])
+            default_alpha = float(prow[f"alpha_{stat}"])
 
-            for model_id, mu_prefix in arena_models:
+            for model_id, mu_prefix, a_pts_ovr, a_ast_ovr in arena_models:
                 mu_val = float(prow[f"{mu_prefix}_{stat}"])
+                alpha_val = (
+                    a_pts_ovr if (stat == "pts" and a_pts_ovr is not None)
+                    else a_ast_ovr if (stat == "ast" and a_ast_ovr is not None)
+                    else default_alpha
+                )
                 r_nb, p_nb = nb_params_from_mean_alpha(np.array([mu_val]), np.array([alpha_val]))
                 p_over = float(
                     np.clip(1.0 - nbinom.cdf(np.floor(pl.line), r_nb[0], p_nb[0]), 1e-4, 1.0 - 1e-4)
