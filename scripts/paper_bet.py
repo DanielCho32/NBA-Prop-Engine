@@ -301,6 +301,14 @@ def main() -> None:
     added = append_paper_bets(new_bets, ledger_path=args.ledger)
     logging.info("Logged %d new v2 +EV paper bets to %s", added, args.ledger)
 
+    # Auto-export & push updated JSON snapshot to dcho.ca portfolio repo (0 extra API credits)
+    try:
+        from export_portfolio_snapshot import publish_portfolio_snapshot
+
+        publish_portfolio_snapshot(push=True)
+    except Exception as exc:
+        logging.warning("Portfolio snapshot export/push skipped or failed: %s", exc)
+
 
 if __name__ == "__main__":
     main()

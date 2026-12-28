@@ -1,4 +1,4 @@
-.PHONY: install install-dev lint test spike odds-log ingest-smoke ingest-bulk ingest-all consolidate stage-a stage-b stage-c stage-d api app paper-bet paper-grade
+.PHONY: install install-dev lint test spike odds-log ingest-smoke ingest-bulk ingest-all consolidate stage-a stage-b stage-c stage-d api app paper-bet paper-grade export-portfolio
 
 PYTHON := .venv/bin/python
 PIP := .venv/bin/pip
@@ -59,3 +59,6 @@ paper-bet:
 
 paper-grade:
 	$(PYTHON) scripts/paper_grade.py
+
+export-portfolio:
+	$(PYTHON) scripts/export_portfolio_snapshot.py --push

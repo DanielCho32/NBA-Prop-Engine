@@ -65,6 +65,14 @@ def main() -> None:
         print("\n=== Champion-Challenger Model Leaderboard ===")
         print(lb.to_string(index=False))
 
+    # Auto-export & push updated JSON snapshot to dcho.ca portfolio repo (0 extra API credits)
+    try:
+        from export_portfolio_snapshot import publish_portfolio_snapshot
+
+        publish_portfolio_snapshot(push=True)
+    except Exception as exc:
+        logging.warning("Portfolio snapshot export/push skipped or failed: %s", exc)
+
 
 if __name__ == "__main__":
     main()
