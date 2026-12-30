@@ -187,3 +187,22 @@ def test_multi_model_arena_dedup_and_leaderboard(tmp_path: Path) -> None:
     lb = summarize_by_model(graded)
     assert set(lb["model_id"]) == {"v2.1_ensemble", "tier3_pytorch"}
     assert (lb["win_rate_pct"] == 100.0).all()
+
+
+def test_espn_injury_resolver_handles_scratches_and_returns() -> None:
+    from nba_sgp.ingestion.espn_injuries import resolve_inactive_player_ids
+
+    roster = pd.DataFrame(
+        [
+            {"player_id": 1, "player_name": "Luka Dončić", "game_date": date(2026, 12, 28), "played_last_game": True},
+            {"player_id": 2, "player_name": "Kyrie Irving", "game_date": date(2026, 12, 26), "played_last_game": False},
+            {"player_id": 3, "player_name": "Cooper Flagg", "game_date": date(2026, 12, 28), "played_last_game": True},
+        ]
+    )
+    # Luka ruled Out same-day; Kyrie NOT listed Out (returning from 1-game rest!)
+    espn = {"DAL": [{"name": "Luka Doncic", "status": "Out", "reason": "Left Calf Strain"}]}
+    inactive = resolve_inactive_player_ids(roster, "DAL", espn)
+    assert inactive == {1}
+
+    # Offline fallback (empty dict) falls back to ~played_last_game
+    assert resolve_inactive_player_ids(roster, "DAL", {}) == {2}

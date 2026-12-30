@@ -14,16 +14,18 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import re
 import subprocess
-import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
-import requests
+
+from nba_sgp.ingestion.espn_injuries import (
+    fetch_espn_injuries,
+    resolve_inactive_player_ids,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,88 +41,6 @@ CORE_MODEL_LABELS: dict[str, str] = {
     "tier1_eb_ridge": "Tier 1 EB Ridge Baseline",
     "v2.0_wide_alpha": "v2.0 Wide-Alpha (Prev)",
 }
-
-
-ESPN_INJURIES_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
-
-ESPN_TEAM_TO_TRICODE: dict[str, str] = {
-    "Atlanta Hawks": "ATL",
-    "Boston Celtics": "BOS",
-    "Brooklyn Nets": "BKN",
-    "Charlotte Hornets": "CHA",
-    "Chicago Bulls": "CHI",
-    "Cleveland Cavaliers": "CLE",
-    "Dallas Mavericks": "DAL",
-    "Denver Nuggets": "DEN",
-    "Detroit Pistons": "DET",
-    "Golden State Warriors": "GSW",
-    "Houston Rockets": "HOU",
-    "Indiana Pacers": "IND",
-    "LA Clippers": "LAC",
-    "Los Angeles Clippers": "LAC",
-    "Los Angeles Lakers": "LAL",
-    "Memphis Grizzlies": "MEM",
-    "Miami Heat": "MIA",
-    "Milwaukee Bucks": "MIL",
-    "Minnesota Timberwolves": "MIN",
-    "New Orleans Pelicans": "NOP",
-    "New York Knicks": "NYK",
-    "Oklahoma City Thunder": "OKC",
-    "Orlando Magic": "ORL",
-    "Philadelphia 76ers": "PHI",
-    "Phoenix Suns": "PHX",
-    "Portland Trail Blazers": "POR",
-    "Sacramento Kings": "SAC",
-    "San Antonio Spurs": "SAS",
-    "Toronto Raptors": "TOR",
-    "Utah Jazz": "UTA",
-    "Washington Wizards": "WAS",
-}
-
-
-def _norm_name(name: str) -> str:
-    """Normalize player name (strip accents, punctuation, Jr./III) for cross-API matching."""
-    nfkd = unicodedata.normalize("NFKD", name)
-    ascii_str = "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
-    ascii_str = re.sub(r"\b(jr|sr|ii|iii|iv)\b\.?", "", ascii_str)
-    return re.sub(r"[^a-z0-9]+", " ", ascii_str).strip()
-
-
-def fetch_espn_injuries() -> dict[str, list[dict[str, str]]]:
-    """Fetch public ESPN NBA injury report keyed by NBA 3-letter tricode (safe offline fallback)."""
-    try:
-        resp = requests.get(ESPN_INJURIES_URL, timeout=15)
-        resp.raise_for_status()
-        payload = resp.json()
-    except Exception as exc:
-        logger.warning("ESPN injuries fetch failed (%s); continuing without live injuries.", exc)
-        return {}
-
-    by_team: dict[str, list[dict[str, str]]] = {}
-    for team_obj in payload.get("injuries", []):
-        tricode = ESPN_TEAM_TO_TRICODE.get(str(team_obj.get("displayName", "")).strip())
-        if not tricode:
-            continue
-        entries: list[dict[str, str]] = []
-        for inj in team_obj.get("injuries", []):
-            athlete = inj.get("athlete") or {}
-            name = str(athlete.get("displayName") or athlete.get("shortName") or "").strip()
-            status = str(inj.get("status") or "").strip()
-            if not name or not status:
-                continue
-
-            details = inj.get("details") or {}
-            side = str(details.get("side") or "").strip()
-            inj_type = str(details.get("type") or "").strip()
-            detail = str(details.get("detail") or "").strip()
-            parts = [p for p in (side, inj_type, detail) if p and p.lower() != "not specified"]
-            reason = " ".join(parts).strip()
-            if not reason:
-                reason = str(inj.get("shortComment") or status).strip()
-
-            entries.append({"name": name, "status": status, "reason": reason})
-        by_team[tricode] = entries
-    return by_team
 
 
 def _clean_float(val: Any, digits: int = 2, default: float = 0.0) -> float:
@@ -379,24 +299,50 @@ def build_snapshot(out_path: Path) -> bool:
     # Fetch live ESPN NBA injury report (safe fallback to {} when offline)
     espn_injuries = fetch_espn_injuries()
 
-    # Build 30-team rosters (top 8 rotation players per team, normalized to 240.0 min)
+    # Build 30-team rosters: up to 8 active rotation players (normalized to exact 240.0 min)
+    # plus up to 2 notable 'Out' rotation players so toggling them out never starves the team.
     teams: list[dict[str, Any]] = []
     for tricode, tgrp in merged.groupby("team_tricode", sort=True):
-        # Prioritize players who played recently and have highest projected minutes
-        tgrp = tgrp.sort_values(["pred_min_mean", "eb_min"], ascending=False).head(8).copy()
-        if len(tgrp) < 5:
-            continue
-
-        raw_mins = tgrp["pred_min_mean"].fillna(tgrp["eb_min"]).clip(lower=6.0).to_numpy(dtype=float)
-        norm_mins = raw_mins * (240.0 / raw_mins.sum())
-
-        team_name = str(tgrp["TEAM_NAME"].iloc[0]) if "TEAM_NAME" in tgrp.columns else str(tricode)
+        tgrp = tgrp.copy()
+        latest_dt_team = tgrp["game_date"].max()
+        tgrp["played_last_game"] = tgrp["game_date"] == latest_dt_team
         team_id_val = int(tgrp["team_id"].iloc[0])
-        team_pace = _clean_float(tgrp["team_eb_pace"].median(), 1, 99.0)
+        latest_gid = latest_game_id_by_team.get(team_id_val, "")
+        team_injuries = espn_injuries.get(str(tricode), [])
+
+        espn_inactive = resolve_inactive_player_ids(tgrp, str(tricode), espn_injuries)
+        box_inactive = set(inactive_by_game_team.get((latest_gid, team_id_val), []))
+        team_inactive_set = espn_inactive if espn_injuries else (espn_inactive | box_inactive)
+
+        active_pool = (
+            tgrp[~tgrp["player_id"].isin(team_inactive_set)]
+            .sort_values(["pred_min_mean", "eb_min"], ascending=False)
+            .head(10)
+        )
+        out_pool = (
+            tgrp[tgrp["player_id"].isin(team_inactive_set)]
+            .sort_values(["eb_min", "pred_min_mean"], ascending=False)
+            .head(2)
+        )
+        if len(active_pool) < 5:
+            active_pool = tgrp.sort_values(["pred_min_mean", "eb_min"], ascending=False).head(8)
+            out_pool = pd.DataFrame(columns=tgrp.columns)
+
+        tgrp_sel = pd.concat([active_pool, out_pool], ignore_index=True)
+        n_active = len(active_pool)
+
+        # Normalize ONLY the active rotation to exact 240.0 min (inactive players keep natural eb_min)
+        act_raw = active_pool["pred_min_mean"].fillna(active_pool["eb_min"]).clip(lower=6.0).to_numpy(dtype=float)
+        act_norm = act_raw * (240.0 / act_raw.sum())
+        out_mins = out_pool["eb_min"].clip(lower=6.0).to_numpy(dtype=float) if not out_pool.empty else np.array([], dtype=float)
+        norm_mins = np.concatenate([act_norm, out_mins])
+
+        team_name = str(tgrp_sel["TEAM_NAME"].iloc[0]) if "TEAM_NAME" in tgrp_sel.columns else str(tricode)
+        team_pace = _clean_float(tgrp_sel["team_eb_pace"].median(), 1, 99.0)
         team_def_rtg = def_rtg_by_team_id.get(team_id_val, 114.5)
 
         roster_list: list[dict[str, Any]] = []
-        for idx, (_, r) in enumerate(tgrp.iterrows()):
+        for idx, (_, r) in enumerate(tgrp_sel.iterrows()):
             pid = int(r["player_id"])
             base_min = round(float(norm_mins[idx]), 1)
             eb_pts_36 = _clean_float(r["eb_pts_36"], 1, 14.0)
@@ -411,7 +357,6 @@ def build_snapshot(out_path: Path) -> bool:
             ens_pts = _clean_float(r.get("ens_mu_pts"), 1, round(0.5 * (t2_pts + t3_pts), 1))
             ens_ast = _clean_float(r.get("ens_mu_ast"), 1, round(0.5 * (t2_ast + t3_ast), 1))
 
-            # Scale model base projections slightly if raw_min differed from normalized base_min
             raw_m = max(float(r.get("pred_min_mean") or base_min), 1.0)
             scale = base_min / raw_m
 
@@ -454,24 +399,13 @@ def build_snapshot(out_path: Path) -> bool:
                 }
             )
 
-        # Ensure exact 240.0 sum after rounding
-        drift = round(240.0 - sum(p["base_min"] for p in roster_list), 1)
-        if roster_list and abs(drift) > 0:
+        # Ensure exact 240.0 sum across ACTIVE players after rounding
+        active_sum = sum(p["base_min"] for p in roster_list[:n_active])
+        drift = round(240.0 - active_sum, 1)
+        if n_active > 0 and abs(drift) > 0:
             roster_list[0]["base_min"] = round(roster_list[0]["base_min"] + drift, 1)
 
-        latest_gid = latest_game_id_by_team.get(team_id_val, "")
-        team_inactive_set = set(inactive_by_game_team.get((latest_gid, team_id_val), []))
-        team_injuries = espn_injuries.get(str(tricode), [])
-        out_names = {
-            _norm_name(inj["name"])
-            for inj in team_injuries
-            if inj["status"].strip().lower() == "out"
-        }
-        roster_inactive_ids = [
-            p["id"]
-            for p in roster_list
-            if (p["id"] in team_inactive_set) or (_norm_name(p["name"]) in out_names)
-        ]
+        roster_inactive_ids = [p["id"] for p in roster_list[n_active:]]
 
         teams.append(
             {

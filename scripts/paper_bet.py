@@ -30,6 +30,7 @@ from scipy.stats import nbinom
 from nba_sgp.api.main import EngineState
 from nba_sgp.evaluation.metrics import nb_params_from_mean_alpha
 from nba_sgp.features.store import build_feature_store
+from nba_sgp.ingestion.espn_injuries import fetch_espn_injuries, resolve_inactive_player_ids
 from nba_sgp.ingestion.nba_pipeline import (
     IngestionConfig,
     consolidate_processed_tables,
@@ -177,6 +178,9 @@ def main() -> None:
             logging.warning("Pre-scan snapshot refresh failed (%s); continuing with cached snapshot.", exc)
 
     eng = EngineState(Path("data/processed"))
+    espn_injuries = fetch_espn_injuries()
+    if espn_injuries:
+        logging.info("Loaded live ESPN NBA injury report for %d teams.", len(espn_injuries))
     snapshot_ts = datetime.now(UTC)
 
     events_json = _get_json_with_retry(
@@ -227,8 +231,8 @@ def main() -> None:
 
         h_ros = eng.get_team_roster(home_tri)
         a_ros = eng.get_team_roster(away_tri)
-        inactive = set(h_ros.loc[~h_ros["played_last_game"], "player_id"].astype(int)) | set(
-            a_ros.loc[~a_ros["played_last_game"], "player_id"].astype(int)
+        inactive = resolve_inactive_player_ids(h_ros, home_tri, espn_injuries) | resolve_inactive_player_ids(
+            a_ros, away_tri, espn_injuries
         )
         sim_h = eng.simulate_team(home_tri, away_tri, True, inactive)
         sim_a = eng.simulate_team(away_tri, home_tri, False, inactive)
