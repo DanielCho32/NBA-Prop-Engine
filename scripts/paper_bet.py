@@ -235,15 +235,16 @@ def main() -> None:
             .date()
         )
 
-        # Champion-Challenger Arena: score all 5 models (4 v2.1 tiers + previous v2.0 wide-alpha)
+        # Champion-Challenger Arena: score all 6 models (4 v2.1 tiers + v2.0 + v1_archived)
         # on the exact same pre-tip DraftKings lines (0 extra Odds API credits).
-        # Format: (model_id, mu_prefix, alpha_pts_override, alpha_ast_override)
-        arena_models: tuple[tuple[str, str, float | None, float | None], ...] = (
-            ("v2.1_ensemble", "mu", None, None),
-            ("tier3_pytorch", "t3_mu", None, None),
-            ("tier2_lgbm", "t2_mu", None, None),
-            ("tier1_eb_ridge", "t1_mu", None, None),
-            ("v2.0_wide_alpha", "mu", 0.3034, 0.08918),
+        # Format: (model_id, mu_prefix, alpha_pts_ovr, alpha_ast_ovr, min_ev, max_ev, max_kelly)
+        arena_models: tuple[tuple[str, str, float | None, float | None, float, float, float], ...] = (
+            ("v2.1_ensemble", "mu", None, None, args.min_ev_pct, args.max_ev_pct, args.max_kelly_units),
+            ("tier3_pytorch", "t3_mu", None, None, args.min_ev_pct, args.max_ev_pct, args.max_kelly_units),
+            ("tier2_lgbm", "t2_mu", None, None, args.min_ev_pct, args.max_ev_pct, args.max_kelly_units),
+            ("tier1_eb_ridge", "t1_mu", None, None, args.min_ev_pct, args.max_ev_pct, args.max_kelly_units),
+            ("v2.0_wide_alpha", "mu", 0.3034, 0.08918, args.min_ev_pct, args.max_ev_pct, args.max_kelly_units),
+            ("v1_archived", "mu", 0.3034, 0.25, 3.0, 999.0, 5.0),
         )
 
         for pl in book_lines:
@@ -253,7 +254,7 @@ def main() -> None:
             stat = "pts" if pl.market == "player_points" else "ast"
             default_alpha = float(prow[f"alpha_{stat}"])
 
-            for model_id, mu_prefix, a_pts_ovr, a_ast_ovr in arena_models:
+            for model_id, mu_prefix, a_pts_ovr, a_ast_ovr, min_ev, max_ev, max_k in arena_models:
                 mu_val = float(prow[f"{mu_prefix}_{stat}"])
                 alpha_val = (
                     a_pts_ovr if (stat == "pts" and a_pts_ovr is not None)
@@ -274,7 +275,7 @@ def main() -> None:
                     if not (1.50 <= dec_odds <= 2.50):
                         continue
                     ev_pct = compute_ev_pct(mod_p, dec_odds)
-                    if is_eligible_ev(ev_pct, min_ev_pct=args.min_ev_pct, max_ev_pct=args.max_ev_pct):
+                    if is_eligible_ev(ev_pct, min_ev_pct=min_ev, max_ev_pct=max_ev):
                         new_bets.append(
                             PaperBetRecord(
                                 game_date=game_dt,
@@ -293,7 +294,7 @@ def main() -> None:
                                 book_implied_prob=round(book_p, 4),
                                 ev_pct=ev_pct,
                                 kelly_stake_units=fractional_kelly_units(
-                                    mod_p, dec_odds, max_units=args.max_kelly_units
+                                    mod_p, dec_odds, max_units=max_k
                                 ),
                             )
                         )
