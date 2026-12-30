@@ -36,13 +36,17 @@ from nba_sgp.paper_trading.ledger import (
     summarize_by_model,
 )
 
+PRIMARY_MODELS: frozenset[str] = frozenset({"v2.1_ensemble", "v2.0_wide_alpha", "v1_archived"})
+
 MODEL_COLORS: dict[str, str] = {
-    "v2.1_ensemble": "#00C896",    # Emerald Green (Champion)
-    "tier3_pytorch": "#3B82F6",    # Electric Blue (PyTorch Structural)
-    "tier2_lgbm": "#F59E0B",       # Amber Gold (LightGBM)
-    "tier1_eb_ridge": "#EF4444",   # Coral Red (Linear Baseline)
-    "v2.0_wide_alpha": "#A855F7",  # Purple (Previous v2.0 Wide Dispersion)
-    "v1_archived": "#94A3B8",      # Slate Gray (Archived v1 Stale Baseline)
+    # Primary versioned models (bright & crisp)
+    "v2.1_ensemble": "#00E5A3",    # Bright Emerald Green (Champion)
+    "v2.0_wide_alpha": "#C084FC",  # Bright Purple (Previous v2.0)
+    "v1_archived": "#FB7185",      # Bright Rose/Red (Original v1)
+    # Component / baseline benchmarks (dimmed & muted)
+    "tier3_pytorch": "#4B6B99",    # Muted Steel Blue
+    "tier2_lgbm": "#9A7432",       # Muted Ochre
+    "tier1_eb_ridge": "#8C4A4A",   # Muted Brick
 }
 MODEL_LABELS: dict[str, str] = {
     "v2.1_ensemble": "v2.1 Ensemble (Champion)",
@@ -50,7 +54,7 @@ MODEL_LABELS: dict[str, str] = {
     "tier2_lgbm": "Tier 2 LightGBM",
     "tier1_eb_ridge": "Tier 1 EB + Ridge (Baseline)",
     "v2.0_wide_alpha": "v2.0 Wide-Alpha (Prev)",
-    "v1_archived": "v1 Archived (Stale Baseline)",
+    "v1_archived": "v1 Original",
 }
 
 st.set_page_config(
@@ -506,21 +510,31 @@ def main() -> None:
                 pnl_col = "pnl_flat_units" if pnl_mode == "Flat 1-Unit PnL" else "pnl_kelly_units"
 
                 fig_eq = go.Figure()
-                for mid in sorted(graded_df["model_id"].unique().tolist()):
+                # Draw dimmed benchmark sub-models first so primary versioned models sit cleanly on top
+                ordered_mids = sorted(
+                    graded_df["model_id"].unique().tolist(),
+                    key=lambda m: (1 if m in PRIMARY_MODELS else 0, m),
+                )
+                for mid in ordered_mids:
                     sub = graded_df[graded_df["model_id"] == mid].sort_values(
                         ["game_date", "logged_at_utc"]
                     ).reset_index(drop=True)
                     cum_pnl = sub[pnl_col].cumsum()
-                    color = MODEL_COLORS.get(mid, "#A855F7")
+                    color = MODEL_COLORS.get(mid, "#64748B")
                     label = MODEL_LABELS.get(mid, mid)
+                    is_primary = mid in PRIMARY_MODELS
                     fig_eq.add_trace(
                         go.Scatter(
                             x=list(range(1, len(sub) + 1)),
                             y=cum_pnl,
-                            mode="lines+markers",
+                            mode="lines+markers" if is_primary else "lines",
                             name=label,
-                            line={"color": color, "width": 3 if mid == "v2.1_ensemble" else 2},
-                            marker={"size": 4, "color": color},
+                            opacity=1.0 if is_primary else 0.35,
+                            line={
+                                "color": color,
+                                "width": 3.2 if mid == "v2.1_ensemble" else (2.4 if is_primary else 1.5),
+                            },
+                            marker={"size": 4, "color": color} if is_primary else None,
                         )
                     )
                 fig_eq.add_hline(y=0.0, line_dash="dash", line_color="gray", opacity=0.7)
