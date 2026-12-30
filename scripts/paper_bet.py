@@ -21,6 +21,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import numpy as np
+import pandas as pd
 import requests
 import torch
 from dotenv import load_dotenv
@@ -193,6 +194,7 @@ def main() -> None:
     logging.info("Scanning %d upcoming pre-tip NBA events (~%d API credits)...", len(events), len(events) * len(MARKETS))
 
     new_bets: list[PaperBetRecord] = []
+    raw_slate_rows: list[dict[str, Any]] = []
     checked_sides = 0
     skipped_alt_odds = 0
     skipped_low_ev = 0
@@ -239,6 +241,14 @@ def main() -> None:
             .astimezone(ZoneInfo("America/New_York"))
             .date()
         )
+
+        # Archive full unfiltered sportsbook slate (0 extra API credits) for future model backtests
+        for pl_raw in prop_lines:
+            row_dict = pl_raw.model_dump()
+            row_dict["game_date"] = game_dt
+            row_dict["home_tricode"] = home_tri
+            row_dict["away_tricode"] = away_tri
+            raw_slate_rows.append(row_dict)
 
         # Champion-Challenger Arena: score all 6 models (4 v2.1 tiers + v2.0 + v1_archived)
         # on the exact same pre-tip DraftKings lines (0 extra Odds API credits).
@@ -315,6 +325,28 @@ def main() -> None:
                             ),
                         )
                     )
+
+    # Persist full unfiltered daily odds slate to data/raw/odds/ (gitignored, 0 extra API credits)
+    if raw_slate_rows:
+        try:
+            slate_dir = Path("data/raw/odds")
+            slate_dir.mkdir(parents=True, exist_ok=True)
+            slate_date = str(raw_slate_rows[0]["game_date"])
+            slate_path = slate_dir / f"slate_{slate_date}.parquet"
+            new_slate_df = pd.DataFrame(raw_slate_rows)
+            if slate_path.exists():
+                old_slate_df = pd.read_parquet(slate_path)
+                combined_slate = pd.concat([old_slate_df, new_slate_df], ignore_index=True)
+                combined_slate = combined_slate.drop_duplicates(
+                    subset=["event_id", "player_name", "market", "sportsbook", "line"],
+                    keep="last",
+                )
+            else:
+                combined_slate = new_slate_df
+            combined_slate.to_parquet(slate_path, index=False)
+            logging.info("Archived %d full unfiltered prop lines to %s", len(combined_slate), slate_path)
+        except Exception as exc:
+            logging.warning("Failed archiving raw daily odds slate: %s", exc)
 
     added = append_paper_bets(new_bets, ledger_path=args.ledger)
     if added > 0:
