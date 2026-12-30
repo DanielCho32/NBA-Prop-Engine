@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,11 +22,16 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import torch
+from scipy.stats import nbinom
 
+from nba_sgp.api.main import EngineState
+from nba_sgp.evaluation.metrics import nb_params_from_mean_alpha
 from nba_sgp.ingestion.espn_injuries import (
     fetch_espn_injuries,
     resolve_inactive_player_ids,
 )
+from nba_sgp.minutes.allocator import ROLE_COLS
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +47,17 @@ CORE_MODEL_LABELS: dict[str, str] = {
     "tier1_eb_ridge": "Tier 1 EB Ridge Baseline",
     "v2.0_wide_alpha": "v2.0 Wide-Alpha (Prev)",
 }
+
+
+def _exact_half_line(mu: float, alpha: float) -> float:
+    """Return the exact discrete Negative Binomial 50/50 half-point O/U line."""
+    r_arr, p_arr = nb_params_from_mean_alpha(np.array([max(mu, 0.1)]), np.array([alpha]))
+    med = float(nbinom.ppf(0.50, r_arr[0], p_arr[0]))
+    p_over_hi = float(1.0 - nbinom.cdf(med, r_arr[0], p_arr[0]))
+    p_over_lo = float(1.0 - (nbinom.cdf(med - 1, r_arr[0], p_arr[0]) if med > 0 else 0.0))
+    if abs(p_over_hi - 0.5) <= abs(p_over_lo - 0.5):
+        return round(med + 0.5, 1)
+    return round(max(0.5, med - 0.5), 1)
 
 
 def _clean_float(val: Any, digits: int = 2, default: float = 0.0) -> float:
@@ -296,72 +313,116 @@ def build_snapshot(out_path: Path) -> bool:
                 orow["opp_eb_def_rtg"], 1, 114.5
             )
 
+    # Initialize EngineState (single-threaded OpenMP for Apple Silicon safety) so snapshot
+    # projections match paper_bet.py's real Stage B + Stage C (Tier 1/2/3/Ensemble) outputs.
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    torch.set_num_threads(1)
+    eng = EngineState(DATA_DIR / "processed")
+    alpha_pts = float(eng.cal_alpha_pts or 0.1775)
+    alpha_ast = float(eng.cal_alpha_ast or 0.0635)
+
     # Fetch live ESPN NBA injury report (safe fallback to {} when offline)
     espn_injuries = fetch_espn_injuries()
 
-    # Build 30-team rosters: up to 8 active rotation players (normalized to exact 240.0 min)
-    # plus up to 2 notable 'Out' rotation players so toggling them out never starves the team.
+    # Build 30-team rosters using EngineState directly (up to 11 active rotation players
+    # normalized to exact 240.0 min + up to 2 notable 'Out' stars, plus Stage B W weights).
     teams: list[dict[str, Any]] = []
     for tricode, tgrp in merged.groupby("team_tricode", sort=True):
+        tri = str(tricode)
         tgrp = tgrp.copy()
         latest_dt_team = tgrp["game_date"].max()
         tgrp["played_last_game"] = tgrp["game_date"] == latest_dt_team
         team_id_val = int(tgrp["team_id"].iloc[0])
         latest_gid = latest_game_id_by_team.get(team_id_val, "")
-        team_injuries = espn_injuries.get(str(tricode), [])
+        team_injuries = espn_injuries.get(tri, [])
 
-        espn_inactive = resolve_inactive_player_ids(tgrp, str(tricode), espn_injuries)
+        try:
+            ros = eng.get_team_roster(tri, top_n=12)
+        except ValueError:
+            continue
+
+        espn_inactive = resolve_inactive_player_ids(ros, tri, espn_injuries)
         box_inactive = set(inactive_by_game_team.get((latest_gid, team_id_val), []))
         team_inactive_set = espn_inactive if espn_injuries else (espn_inactive | box_inactive)
 
-        active_pool = (
-            tgrp[~tgrp["player_id"].isin(team_inactive_set)]
-            .sort_values(["pred_min_mean", "eb_min"], ascending=False)
-            .head(10)
-        )
-        out_pool = (
-            tgrp[tgrp["player_id"].isin(team_inactive_set)]
-            .sort_values(["eb_min", "pred_min_mean"], ascending=False)
+        # Ensure at least 5 active players remain for EngineState simulation
+        if int((~ros["player_id"].isin(team_inactive_set)).sum()) < 5:
+            team_inactive_set = set()
+
+        # Run real EngineState against a neutral league-average baseline (home=False, neutral opp)
+        # so the frontend's matchupMult (pace/def_rtg/venue) applies cleanly on top without double-counting.
+        sim_active = eng.simulate_team(tri, tri, is_home=False, inactive_ids=team_inactive_set)
+        sim_active = sim_active.sort_values("pred_min_mean", ascending=False).reset_index(drop=True)
+
+        # Also simulate an all-healthy reference to get realistic base projections for 'Out' stars
+        sim_all_healthy = eng.simulate_team(tri, tri, is_home=False, inactive_ids=set())
+        out_rows = (
+            sim_all_healthy[sim_all_healthy["player_id"].isin(team_inactive_set)]
+            .sort_values("eb_min", ascending=False)
             .head(2)
+            .reset_index(drop=True)
         )
-        if len(active_pool) < 5:
-            active_pool = tgrp.sort_values(["pred_min_mean", "eb_min"], ascending=False).head(8)
-            out_pool = pd.DataFrame(columns=tgrp.columns)
 
-        tgrp_sel = pd.concat([active_pool, out_pool], ignore_index=True)
-        n_active = len(active_pool)
+        combined_ros = pd.concat([sim_active, out_rows], ignore_index=True)
+        n_active = len(sim_active)
 
-        # Normalize ONLY the active rotation to exact 240.0 min (inactive players keep natural eb_min)
-        act_raw = active_pool["pred_min_mean"].fillna(active_pool["eb_min"]).clip(lower=6.0).to_numpy(dtype=float)
-        act_norm = act_raw * (240.0 / act_raw.sum())
-        out_mins = out_pool["eb_min"].clip(lower=6.0).to_numpy(dtype=float) if not out_pool.empty else np.array([], dtype=float)
-        norm_mins = np.concatenate([act_norm, out_mins])
-
-        team_name = str(tgrp_sel["TEAM_NAME"].iloc[0]) if "TEAM_NAME" in tgrp_sel.columns else str(tricode)
-        team_pace = _clean_float(tgrp_sel["team_eb_pace"].median(), 1, 99.0)
+        team_name = str(tgrp["TEAM_NAME"].iloc[0]) if "TEAM_NAME" in tgrp.columns else tri
+        team_pace = _clean_float(tgrp["team_eb_pace"].median(), 1, 99.0)
         team_def_rtg = def_rtg_by_team_id.get(team_id_val, 114.5)
 
+        # Precompute Stage B stint-derived positional replacement_weights W across exported roster
+        all_pids = combined_ros["player_id"].astype(int).tolist()
+        all_eb_mins = combined_ros["eb_min"].astype(float).to_numpy()
+        all_roles = combined_ros[list(ROLE_COLS)].fillna(0.0).to_numpy(dtype=np.float64)
+
         roster_list: list[dict[str, Any]] = []
-        for idx, (_, r) in enumerate(tgrp_sel.iterrows()):
+        for idx, r in combined_ros.iterrows():
             pid = int(r["player_id"])
-            base_min = round(float(norm_mins[idx]), 1)
+            is_act = idx < n_active
+            base_min = round(float(r["pred_min_mean"] if is_act else r["eb_min"]), 1)
             eb_pts_36 = _clean_float(r["eb_pts_36"], 1, 14.0)
             eb_ast_36 = _clean_float(r["eb_ast_36"], 1, 3.0)
-            t1_pts = round(base_min * eb_pts_36 / 36.0, 1)
-            t1_ast = round(base_min * eb_ast_36 / 36.0, 1)
 
-            t2_pts = _clean_float(r.get("t2_mu_pts"), 1, t1_pts)
-            t2_ast = _clean_float(r.get("t2_mu_ast"), 1, t1_ast)
-            t3_pts = _clean_float(r.get("t3_mu_pts"), 1, t1_pts)
-            t3_ast = _clean_float(r.get("t3_mu_ast"), 1, t1_ast)
-            ens_pts = _clean_float(r.get("ens_mu_pts"), 1, round(0.5 * (t2_pts + t3_pts), 1))
-            ens_ast = _clean_float(r.get("ens_mu_ast"), 1, round(0.5 * (t2_ast + t3_ast), 1))
+            def _model_entry(pts_v: float, ast_v: float) -> dict[str, float]:
+                p_r = round(max(pts_v, 0.1), 1)
+                a_r = round(max(ast_v, 0.1), 1)
+                return {
+                    "pts": p_r,
+                    "ast": a_r,
+                    "fair_line_pts": _exact_half_line(p_r, alpha_pts),
+                    "fair_line_ast": _exact_half_line(a_r, alpha_ast),
+                }
 
-            raw_m = max(float(r.get("pred_min_mean") or base_min), 1.0)
-            scale = base_min / raw_m
+            ens_pts = float(r["mu_pts"])
+            ens_ast = float(r["mu_ast"])
+            t3_pts = float(r["t3_mu_pts"])
+            t3_ast = float(r["t3_mu_ast"])
+            t2_pts = float(r["t2_mu_pts"])
+            t2_ast = float(r["t2_mu_ast"])
+            t1_pts = float(r["t1_mu_pts"])
+            t1_ast = float(r["t1_mu_ast"])
+
+            # Compute normalized positional replacement weights over the other roster players
+            other_idx = [k for k in range(len(all_pids)) if k != idx]
+            other_pids = [all_pids[k] for k in other_idx]
+            w_arr = eng.overlap_matrix.replacement_weights(
+                absent_player_id=pid,
+                active_player_ids=other_pids,
+                active_base_minutes=all_eb_mins[other_idx],
+                absent_role_vec=all_roles[idx],
+                active_role_vecs=all_roles[other_idx],
+            )
+            rep_weights = {
+                str(t_pid): round(float(w_val), 4)
+                for t_pid, w_val in zip(other_pids, w_arr, strict=True)
+                if w_val >= 0.01
+            }
 
             dk_pts = dk_lines.get((pid, "pts"))
             dk_ast = dk_lines.get((pid, "ast"))
+            l5_a, l5_x, l5_luck = l5_lookup.get(pid, (ens_pts, ens_pts, 0.0))
 
             roster_list.append(
                 {
@@ -370,36 +431,25 @@ def build_snapshot(out_path: Path) -> bool:
                     "starter": idx < 5,
                     "base_min": base_min,
                     "eb_min": _clean_float(r["eb_min"], 1, base_min),
-                    "usage": _clean_float(r.get("t3_usage_share"), 3, 0.18),
+                    "usage": _clean_float(r.get("usage_share"), 3, 0.18),
                     "eb_pts_36": eb_pts_36,
                     "eb_ast_36": eb_ast_36,
-                    "l5_pts": _clean_float(l5_lookup.get(pid, (t1_pts, t1_pts, 0.0))[0], 1, t1_pts),
-                    "xpts_l5": _clean_float(l5_lookup.get(pid, (t1_pts, t1_pts, 0.0))[1], 1, t1_pts),
-                    "shooting_luck_l5": _clean_float(l5_lookup.get(pid, (t1_pts, t1_pts, 0.0))[2], 2, 0.0),
+                    "l5_pts": _clean_float(l5_a, 1, ens_pts),
+                    "xpts_l5": _clean_float(l5_x, 1, ens_pts),
+                    "shooting_luck_l5": _clean_float(l5_luck, 2, 0.0),
+                    "replacement_weights": rep_weights,
                     "models": {
-                        "v2.1_ensemble": {
-                            "pts": round(ens_pts * scale, 1),
-                            "ast": round(ens_ast * scale, 1),
-                        },
-                        "tier3_pytorch": {
-                            "pts": round(t3_pts * scale, 1),
-                            "ast": round(t3_ast * scale, 1),
-                        },
-                        "tier2_lgbm": {
-                            "pts": round(t2_pts * scale, 1),
-                            "ast": round(t2_ast * scale, 1),
-                        },
-                        "tier1_eb_ridge": {
-                            "pts": t1_pts,
-                            "ast": t1_ast,
-                        },
+                        "v2.1_ensemble": _model_entry(ens_pts, ens_ast),
+                        "tier3_pytorch": _model_entry(t3_pts, t3_ast),
+                        "tier2_lgbm": _model_entry(t2_pts, t2_ast),
+                        "tier1_eb_ridge": _model_entry(t1_pts, t1_ast),
                     },
                     "dk_pts": dk_pts,
                     "dk_ast": dk_ast,
                 }
             )
 
-        # Ensure exact 240.0 sum across ACTIVE players after rounding
+        # Ensure exact 240.0 sum across ACTIVE players after 1-decimal rounding
         active_sum = sum(p["base_min"] for p in roster_list[:n_active])
         drift = round(240.0 - active_sum, 1)
         if n_active > 0 and abs(drift) > 0:
@@ -409,7 +459,7 @@ def build_snapshot(out_path: Path) -> bool:
 
         teams.append(
             {
-                "tricode": str(tricode),
+                "tricode": tri,
                 "name": team_name,
                 "pace": team_pace,
                 "def_rtg": team_def_rtg,
