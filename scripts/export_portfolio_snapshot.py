@@ -14,13 +14,16 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import subprocess
+import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import requests
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,88 @@ CORE_MODEL_LABELS: dict[str, str] = {
 }
 
 
+ESPN_INJURIES_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
+
+ESPN_TEAM_TO_TRICODE: dict[str, str] = {
+    "Atlanta Hawks": "ATL",
+    "Boston Celtics": "BOS",
+    "Brooklyn Nets": "BKN",
+    "Charlotte Hornets": "CHA",
+    "Chicago Bulls": "CHI",
+    "Cleveland Cavaliers": "CLE",
+    "Dallas Mavericks": "DAL",
+    "Denver Nuggets": "DEN",
+    "Detroit Pistons": "DET",
+    "Golden State Warriors": "GSW",
+    "Houston Rockets": "HOU",
+    "Indiana Pacers": "IND",
+    "LA Clippers": "LAC",
+    "Los Angeles Clippers": "LAC",
+    "Los Angeles Lakers": "LAL",
+    "Memphis Grizzlies": "MEM",
+    "Miami Heat": "MIA",
+    "Milwaukee Bucks": "MIL",
+    "Minnesota Timberwolves": "MIN",
+    "New Orleans Pelicans": "NOP",
+    "New York Knicks": "NYK",
+    "Oklahoma City Thunder": "OKC",
+    "Orlando Magic": "ORL",
+    "Philadelphia 76ers": "PHI",
+    "Phoenix Suns": "PHX",
+    "Portland Trail Blazers": "POR",
+    "Sacramento Kings": "SAC",
+    "San Antonio Spurs": "SAS",
+    "Toronto Raptors": "TOR",
+    "Utah Jazz": "UTA",
+    "Washington Wizards": "WAS",
+}
+
+
+def _norm_name(name: str) -> str:
+    """Normalize player name (strip accents, punctuation, Jr./III) for cross-API matching."""
+    nfkd = unicodedata.normalize("NFKD", name)
+    ascii_str = "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+    ascii_str = re.sub(r"\b(jr|sr|ii|iii|iv)\b\.?", "", ascii_str)
+    return re.sub(r"[^a-z0-9]+", " ", ascii_str).strip()
+
+
+def fetch_espn_injuries() -> dict[str, list[dict[str, str]]]:
+    """Fetch public ESPN NBA injury report keyed by NBA 3-letter tricode (safe offline fallback)."""
+    try:
+        resp = requests.get(ESPN_INJURIES_URL, timeout=15)
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception as exc:
+        logger.warning("ESPN injuries fetch failed (%s); continuing without live injuries.", exc)
+        return {}
+
+    by_team: dict[str, list[dict[str, str]]] = {}
+    for team_obj in payload.get("injuries", []):
+        tricode = ESPN_TEAM_TO_TRICODE.get(str(team_obj.get("displayName", "")).strip())
+        if not tricode:
+            continue
+        entries: list[dict[str, str]] = []
+        for inj in team_obj.get("injuries", []):
+            athlete = inj.get("athlete") or {}
+            name = str(athlete.get("displayName") or athlete.get("shortName") or "").strip()
+            status = str(inj.get("status") or "").strip()
+            if not name or not status:
+                continue
+
+            details = inj.get("details") or {}
+            side = str(details.get("side") or "").strip()
+            inj_type = str(details.get("type") or "").strip()
+            detail = str(details.get("detail") or "").strip()
+            parts = [p for p in (side, inj_type, detail) if p and p.lower() != "not specified"]
+            reason = " ".join(parts).strip()
+            if not reason:
+                reason = str(inj.get("shortComment") or status).strip()
+
+            entries.append({"name": name, "status": status, "reason": reason})
+        by_team[tricode] = entries
+    return by_team
+
+
 def _clean_float(val: Any, digits: int = 2, default: float = 0.0) -> float:
     try:
         f = float(val)
@@ -48,9 +133,12 @@ def _clean_float(val: Any, digits: int = 2, default: float = 0.0) -> float:
         return default
 
 
-def build_paper_trading_summary(ledger: pd.DataFrame) -> dict[str, Any]:
+def build_paper_trading_summary(
+    ledger: pd.DataFrame,
+    game_matchups: dict[tuple[str, str], tuple[str, str]] | None = None,
+) -> dict[str, Any]:
     if ledger.empty:
-        return {"by_model": [], "recent_bets": []}
+        return {"by_model": [], "recent_bets": [], "equity_curves": {}, "date_range": {"start": "", "end": ""}}
 
     by_model: list[dict[str, Any]] = []
     for model_id, grp in ledger.groupby("model_id", sort=False):
@@ -99,25 +187,78 @@ def build_paper_trading_summary(ledger: pd.DataFrame) -> dict[str, Any]:
     v21 = ledger[ledger["model_id"] == "v2.1_ensemble"].copy()
     src = v21 if not v21.empty else ledger.copy()
     src = src.sort_values(["game_date", "ev_pct"], ascending=[False, False]).head(10)
-    recent_bets = [
-        {
-            "game_date": str(r["game_date"]),
-            "model_id": str(r["model_id"]),
-            "player": str(r["player_a_name"]),
-            "team": str(r["team_a"]),
-            "stat": str(r["stat_a"]).upper(),
-            "side": str(r["side_a"]).upper(),
-            "line": _clean_float(r["line_a"], 1),
-            "decimal_odds": _clean_float(r["decimal_odds"], 2),
-            "model_prob": _clean_float(r["model_prob"], 3),
-            "book_prob": _clean_float(r["book_implied_prob"], 3),
-            "ev_pct": _clean_float(r["ev_pct"], 1),
-            "status": str(r["status"]),
-        }
-        for _, r in src.iterrows()
-    ]
+    matchups = game_matchups or {}
+    recent_bets = []
+    for _, r in src.iterrows():
+        gdate = str(r["game_date"])
+        team_code = str(r["team_a"])
+        opp_code: str | None = None
+        venue: str | None = None
+        if "opp_team" in r.index and pd.notna(r.get("opp_team")):
+            opp_code = str(r["opp_team"])
+            venue = "home" if bool(r.get("is_home", True)) else "away"
+        elif (gdate, team_code) in matchups:
+            opp_code, venue = matchups[(gdate, team_code)]
+        matchup_label = (
+            f"{team_code} {'vs' if venue == 'home' else '@'} {opp_code}"
+            if opp_code
+            else None
+        )
+        recent_bets.append(
+            {
+                "game_date": gdate,
+                "model_id": str(r["model_id"]),
+                "player": str(r["player_a_name"]),
+                "team": team_code,
+                "opponent": opp_code,
+                "venue": venue,
+                "matchup": matchup_label,
+                "stat": str(r["stat_a"]).upper(),
+                "side": str(r["side_a"]).upper(),
+                "line": _clean_float(r["line_a"], 1),
+                "decimal_odds": _clean_float(r["decimal_odds"], 2),
+                "model_prob": _clean_float(r["model_prob"], 3),
+                "book_prob": _clean_float(r["book_implied_prob"], 3),
+                "ev_pct": _clean_float(r["ev_pct"], 1),
+                "status": str(r["status"]),
+            }
+        )
 
-    return {"by_model": by_model, "recent_bets": recent_bets}
+    # Build chronological cumulative PnL equity curves per model (with date stamps)
+    equity_curves: dict[str, list[dict[str, Any]]] = {}
+    graded_all = ledger[ledger["status"].isin(["WIN", "LOSS"])].copy()
+    date_range = {"start": "", "end": ""}
+    if not graded_all.empty:
+        graded_all["game_date_str"] = graded_all["game_date"].astype(str)
+        date_range = {
+            "start": str(graded_all["game_date_str"].min()),
+            "end": str(graded_all["game_date_str"].max()),
+        }
+        sort_cols = ["game_date_str"]
+        if "logged_at_utc" in graded_all.columns:
+            sort_cols.append("logged_at_utc")
+        for model_id, grp in graded_all.groupby("model_id", sort=False):
+            g_sorted = grp.sort_values(sort_cols)
+            flat_cum = g_sorted["pnl_flat_units"].fillna(0.0).cumsum().to_numpy(dtype=float)
+            kelly_cum = g_sorted["pnl_kelly_units"].fillna(0.0).cumsum().to_numpy(dtype=float)
+            dates = g_sorted["game_date_str"].tolist()
+            pts = [{"d": dates[0], "f": 0.0, "k": 0.0}]
+            for i in range(len(dates)):
+                pts.append(
+                    {
+                        "d": dates[i],
+                        "f": round(float(flat_cum[i]), 2),
+                        "k": round(float(kelly_cum[i]), 2),
+                    }
+                )
+            equity_curves[str(model_id)] = pts
+
+    return {
+        "by_model": by_model,
+        "recent_bets": recent_bets,
+        "equity_curves": equity_curves,
+        "date_range": date_range,
+    }
 
 
 def build_snapshot(out_path: Path) -> bool:
@@ -131,6 +272,18 @@ def build_snapshot(out_path: Path) -> bool:
     ledger = pd.read_parquet(ledger_path) if ledger_path.exists() else pd.DataFrame()
     if not ledger.empty and "model_id" not in ledger.columns:
         ledger["model_id"] = "v2.1_ensemble"
+
+    # Also include archived v1 ledger (Dec 16-20) so the equity curve shows full v1 -> v2.0 -> v2.1 iteration
+    v1_path = DATA_DIR / "paper_trading" / "ledger_v1_stale.parquet"
+    ledger_with_v1 = ledger
+    if v1_path.exists():
+        v1_df = pd.read_parquet(v1_path)
+        if not v1_df.empty:
+            v1_df = v1_df.copy()
+            v1_df["model_id"] = "v1_archived"
+            ledger_with_v1 = (
+                v1_df if ledger.empty else pd.concat([v1_df, ledger], ignore_index=True)
+            )
 
     # Latest DraftKings lines per (player_id, stat) from paper trading ledger
     dk_lines: dict[tuple[int, str], dict[str, Any]] = {}
@@ -147,6 +300,32 @@ def build_snapshot(out_path: Path) -> bool:
                     "game_date": str(r["game_date"]),
                 }
 
+    # Lookup exact game matchups from games.parquet + latest inactive players per team
+    games_path = DATA_DIR / "processed" / "games.parquet"
+    inact_path = DATA_DIR / "processed" / "inactive_players.parquet"
+    game_matchups: dict[tuple[str, str], tuple[str, str]] = {}
+    latest_game_id_by_team: dict[int, str] = {}
+    if games_path.exists():
+        games_df = pd.read_parquet(games_path)
+        games_df["game_date_str"] = pd.to_datetime(games_df["game_date"]).dt.strftime("%Y-%m-%d")
+        games_sorted = games_df.sort_values(["game_date_str", "game_id"])
+        for _, gr in games_sorted.iterrows():
+            gd = str(gr["game_date_str"])
+            ht = str(gr["home_tricode"])
+            at = str(gr["away_tricode"])
+            gid = str(gr["game_id"])
+            game_matchups[(gd, ht)] = (at, "home")
+            game_matchups[(gd, at)] = (ht, "away")
+            latest_game_id_by_team[int(gr["home_team_id"])] = gid
+            latest_game_id_by_team[int(gr["away_team_id"])] = gid
+
+    inactive_by_game_team: dict[tuple[str, int], list[int]] = {}
+    if inact_path.exists():
+        inact_df = pd.read_parquet(inact_path)
+        for _, ir in inact_df.iterrows():
+            key = (str(ir["gameId"]), int(ir["teamId"]))
+            inactive_by_game_team.setdefault(key, []).append(int(ir["personId"]))
+
     # Filter to latest season (2026-27)
     latest_season = str(features["season"].max())
     f_cur = features[features["season"] == latest_season].copy()
@@ -154,12 +333,16 @@ def build_snapshot(out_path: Path) -> bool:
     p_cur = preds[preds["season"] == latest_season].copy()
     p_cur["game_date"] = pd.to_datetime(p_cur["game_date"])
 
-    # Latest row per player in 2026-27
-    f_latest = (
-        f_cur.sort_values(["game_date", "game_id"])
-        .groupby("player_id", as_index=False)
-        .last()
-    )
+    # Latest row per player in 2026-27 + true forward-looking Last-5 (including latest finished game)
+    f_sorted = f_cur.sort_values(["game_date", "game_id"])
+    f_latest = f_sorted.groupby("player_id", as_index=False).last()
+
+    l5_lookup: dict[int, tuple[float, float, float]] = {}
+    for pid_key, pgrp in f_sorted.groupby("player_id", sort=False):
+        tail5 = pgrp.tail(5)
+        l5_actual = float(tail5["actual_pts"].mean())
+        l5_xpts = float((tail5["eb_pts_36"] * tail5["actual_min"] / 36.0).mean())
+        l5_lookup[int(pid_key)] = (l5_actual, l5_xpts, l5_actual - l5_xpts)
     p_latest = (
         p_cur.sort_values(["game_date", "game_id"])
         .groupby("player_id", as_index=False)
@@ -180,6 +363,22 @@ def build_snapshot(out_path: Path) -> bool:
     merged = f_latest.merge(p_latest, on="player_id", how="left")
     as_of_date = str(f_cur["game_date"].max().date())
 
+    # Latest defensive rating per team_id (from rows where that team is the opponent)
+    def_rtg_by_team_id: dict[int, float] = {}
+    if "opp_team_id" in f_sorted.columns and "opp_eb_def_rtg" in f_sorted.columns:
+        opp_latest = (
+            f_sorted.dropna(subset=["opp_team_id", "opp_eb_def_rtg"])
+            .groupby("opp_team_id", as_index=False)
+            .last()
+        )
+        for _, orow in opp_latest.iterrows():
+            def_rtg_by_team_id[int(orow["opp_team_id"])] = _clean_float(
+                orow["opp_eb_def_rtg"], 1, 114.5
+            )
+
+    # Fetch live ESPN NBA injury report (safe fallback to {} when offline)
+    espn_injuries = fetch_espn_injuries()
+
     # Build 30-team rosters (top 8 rotation players per team, normalized to 240.0 min)
     teams: list[dict[str, Any]] = []
     for tricode, tgrp in merged.groupby("team_tricode", sort=True):
@@ -192,7 +391,9 @@ def build_snapshot(out_path: Path) -> bool:
         norm_mins = raw_mins * (240.0 / raw_mins.sum())
 
         team_name = str(tgrp["TEAM_NAME"].iloc[0]) if "TEAM_NAME" in tgrp.columns else str(tricode)
+        team_id_val = int(tgrp["team_id"].iloc[0])
         team_pace = _clean_float(tgrp["team_eb_pace"].median(), 1, 99.0)
+        team_def_rtg = def_rtg_by_team_id.get(team_id_val, 114.5)
 
         roster_list: list[dict[str, Any]] = []
         for idx, (_, r) in enumerate(tgrp.iterrows()):
@@ -227,9 +428,9 @@ def build_snapshot(out_path: Path) -> bool:
                     "usage": _clean_float(r.get("t3_usage_share"), 3, 0.18),
                     "eb_pts_36": eb_pts_36,
                     "eb_ast_36": eb_ast_36,
-                    "l5_pts": _clean_float(r.get("actual_pts_l5"), 1, t1_pts),
-                    "xpts_l5": _clean_float(r.get("eb_xpts_l5"), 1, t1_pts),
-                    "shooting_luck_l5": _clean_float(r.get("shooting_luck_l5"), 2, 0.0),
+                    "l5_pts": _clean_float(l5_lookup.get(pid, (t1_pts, t1_pts, 0.0))[0], 1, t1_pts),
+                    "xpts_l5": _clean_float(l5_lookup.get(pid, (t1_pts, t1_pts, 0.0))[1], 1, t1_pts),
+                    "shooting_luck_l5": _clean_float(l5_lookup.get(pid, (t1_pts, t1_pts, 0.0))[2], 2, 0.0),
                     "models": {
                         "v2.1_ensemble": {
                             "pts": round(ens_pts * scale, 1),
@@ -258,11 +459,28 @@ def build_snapshot(out_path: Path) -> bool:
         if roster_list and abs(drift) > 0:
             roster_list[0]["base_min"] = round(roster_list[0]["base_min"] + drift, 1)
 
+        latest_gid = latest_game_id_by_team.get(team_id_val, "")
+        team_inactive_set = set(inactive_by_game_team.get((latest_gid, team_id_val), []))
+        team_injuries = espn_injuries.get(str(tricode), [])
+        out_names = {
+            _norm_name(inj["name"])
+            for inj in team_injuries
+            if inj["status"].strip().lower() == "out"
+        }
+        roster_inactive_ids = [
+            p["id"]
+            for p in roster_list
+            if (p["id"] in team_inactive_set) or (_norm_name(p["name"]) in out_names)
+        ]
+
         teams.append(
             {
                 "tricode": str(tricode),
                 "name": team_name,
                 "pace": team_pace,
+                "def_rtg": team_def_rtg,
+                "injuries": team_injuries,
+                "inactive_ids": roster_inactive_ids,
                 "roster": roster_list,
             }
         )
@@ -280,7 +498,7 @@ def build_snapshot(out_path: Path) -> bool:
         stage_b_metrics[-1],
     )
 
-    paper_trading = build_paper_trading_summary(ledger)
+    paper_trading = build_paper_trading_summary(ledger_with_v1, game_matchups=game_matchups)
 
     # Core 4 roster-simulator models + any additional models tracked in ledger.parquet (e.g. v2.0, v2.2, v3.0)
     core_ids = ["v2.1_ensemble", "tier3_pytorch", "tier2_lgbm", "tier1_eb_ridge"]

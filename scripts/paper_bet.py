@@ -193,6 +193,11 @@ def main() -> None:
     logging.info("Scanning %d upcoming pre-tip NBA events (~%d API credits)...", len(events), len(events) * len(MARKETS))
 
     new_bets: list[PaperBetRecord] = []
+    checked_sides = 0
+    skipped_alt_odds = 0
+    skipped_low_ev = 0
+    skipped_high_ev_trap = 0
+
     for ev in events:
         home_tri = TEAM_NAME_TO_TRICODE.get(str(ev.get("home_team", "")))
         away_tri = TEAM_NAME_TO_TRICODE.get(str(ev.get("away_team", "")))
@@ -271,36 +276,66 @@ def main() -> None:
                     ("over", p_over, pl.over_odds, pl.devig_over_prob),
                     ("under", p_under, pl.under_odds, 1.0 - pl.devig_over_prob),
                 ):
+                    checked_sides += 1
                     # Skip extreme longshot/heavy-juice alt lines outside standard main-line range
                     if not (1.50 <= dec_odds <= 2.50):
+                        skipped_alt_odds += 1
                         continue
                     ev_pct = compute_ev_pct(mod_p, dec_odds)
-                    if is_eligible_ev(ev_pct, min_ev_pct=min_ev, max_ev_pct=max_ev):
-                        new_bets.append(
-                            PaperBetRecord(
-                                game_date=game_dt,
-                                model_id=model_id,
-                                source="auto_odds_api",
-                                bet_type="single",
-                                sportsbook=pl.sportsbook,
-                                player_a_id=int(prow["player_id"]),
-                                player_a_name=str(prow["player_name"]),
-                                team_a=str(prow["team_tricode"]),
-                                stat_a=stat,
-                                side_a=side,  # type: ignore[arg-type]
-                                line_a=pl.line,
-                                decimal_odds=dec_odds,
-                                model_prob=round(mod_p, 4),
-                                book_implied_prob=round(book_p, 4),
-                                ev_pct=ev_pct,
-                                kelly_stake_units=fractional_kelly_units(
-                                    mod_p, dec_odds, max_units=max_k
-                                ),
-                            )
+                    if ev_pct < min_ev:
+                        skipped_low_ev += 1
+                        continue
+                    if ev_pct > max_ev:
+                        skipped_high_ev_trap += 1
+                        continue
+                    team_tri = str(prow["team_tricode"])
+                    player_is_home = team_tri == home_tri
+                    opp_tri = away_tri if player_is_home else home_tri
+                    new_bets.append(
+                        PaperBetRecord(
+                            game_date=game_dt,
+                            model_id=model_id,
+                            source="auto_odds_api",
+                            bet_type="single",
+                            sportsbook=pl.sportsbook,
+                            player_a_id=int(prow["player_id"]),
+                            player_a_name=str(prow["player_name"]),
+                            team_a=team_tri,
+                            opp_team=opp_tri,
+                            is_home=player_is_home,
+                            stat_a=stat,
+                            side_a=side,  # type: ignore[arg-type]
+                            line_a=pl.line,
+                            decimal_odds=dec_odds,
+                            model_prob=round(mod_p, 4),
+                            book_implied_prob=round(book_p, 4),
+                            ev_pct=ev_pct,
+                            kelly_stake_units=fractional_kelly_units(
+                                mod_p, dec_odds, max_units=max_k
+                            ),
                         )
+                    )
 
     added = append_paper_bets(new_bets, ledger_path=args.ledger)
-    logging.info("Logged %d new v2 +EV paper bets to %s", added, args.ledger)
+    if added > 0:
+        logging.info("Logged %d new v2 +EV paper bets to %s", added, args.ledger)
+    elif not events:
+        logging.info("No bets logged: 0 upcoming pre-tip NBA games in the next 24h.")
+    elif not new_bets:
+        logging.info(
+            "No eligible bets found (%d player-sides checked: %d below min EV%%, "
+            "%d skipped as >max EV%% injury traps, %d outside 1.50-2.50 main-line odds).",
+            checked_sides,
+            skipped_low_ev,
+            skipped_high_ev_trap,
+            skipped_alt_odds,
+        )
+    else:
+        logging.info(
+            "No new bets added: all %d eligible +EV bets were already logged in %s.",
+            len(new_bets),
+            args.ledger,
+        )
 
     # Auto-export & push updated JSON snapshot to dcho.ca portfolio repo (0 extra API credits)
     try:

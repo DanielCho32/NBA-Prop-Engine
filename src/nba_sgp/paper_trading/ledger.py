@@ -30,6 +30,8 @@ class PaperBetRecord(BaseModel):
     player_a_id: int
     player_a_name: str
     team_a: str
+    opp_team: str | None = None
+    is_home: bool | None = None
     stat_a: Literal["pts", "ast"]
     side_a: Literal["over", "under"] = "over"
     line_a: float = Field(..., gt=0.0)
@@ -115,6 +117,10 @@ def load_ledger(ledger_path: Path = DEFAULT_LEDGER_PATH) -> pd.DataFrame:
         df["model_id"] = "v2.1_ensemble"
     else:
         df["model_id"] = df["model_id"].fillna("v2.1_ensemble")
+    if "opp_team" not in df.columns:
+        df["opp_team"] = None
+    if "is_home" not in df.columns:
+        df["is_home"] = None
     return df
 
 
