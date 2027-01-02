@@ -75,7 +75,13 @@ def build_paper_trading_summary(
     game_matchups: dict[tuple[str, str], tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     if ledger.empty:
-        return {"by_model": [], "recent_bets": [], "equity_curves": {}, "date_range": {"start": "", "end": ""}}
+        return {
+            "by_model": [],
+            "recent_bets": [],
+            "bet_history": [],
+            "equity_curves": {},
+            "date_range": {"start": "", "end": ""},
+        }
 
     by_model: list[dict[str, Any]] = []
     for model_id, grp in ledger.groupby("model_id", sort=False):
@@ -120,13 +126,10 @@ def build_paper_trading_summary(
     # Sort with v2.1_ensemble first, then by total_bets desc
     by_model.sort(key=lambda r: (0 if r["model_id"] == "v2.1_ensemble" else 1, -r["total_bets"]))
 
-    # Recent pre-tip DraftKings picks (prefer v2.1_ensemble)
-    v21 = ledger[ledger["model_id"] == "v2.1_ensemble"].copy()
-    src = v21 if not v21.empty else ledger.copy()
-    src = src.sort_values(["game_date", "ev_pct"], ascending=[False, False]).head(10)
+    # Recent pre-tip DraftKings picks (prefer v2.1_ensemble) + full v2.1_ensemble bet history
     matchups = game_matchups or {}
-    recent_bets = []
-    for _, r in src.iterrows():
+
+    def _format_bet(r: pd.Series) -> dict[str, Any]:
         gdate = str(r["game_date"])
         team_code = str(r["team_a"])
         opp_code: str | None = None
@@ -141,25 +144,37 @@ def build_paper_trading_summary(
             if opp_code
             else None
         )
-        recent_bets.append(
-            {
-                "game_date": gdate,
-                "model_id": str(r["model_id"]),
-                "player": str(r["player_a_name"]),
-                "team": team_code,
-                "opponent": opp_code,
-                "venue": venue,
-                "matchup": matchup_label,
-                "stat": str(r["stat_a"]).upper(),
-                "side": str(r["side_a"]).upper(),
-                "line": _clean_float(r["line_a"], 1),
-                "decimal_odds": _clean_float(r["decimal_odds"], 2),
-                "model_prob": _clean_float(r["model_prob"], 3),
-                "book_prob": _clean_float(r["book_implied_prob"], 3),
-                "ev_pct": _clean_float(r["ev_pct"], 1),
-                "status": str(r["status"]),
-            }
-        )
+        return {
+            "game_date": gdate,
+            "model_id": str(r["model_id"]),
+            "player": str(r["player_a_name"]),
+            "team": team_code,
+            "opponent": opp_code,
+            "venue": venue,
+            "matchup": matchup_label,
+            "stat": str(r["stat_a"]).upper(),
+            "side": str(r["side_a"]).upper(),
+            "line": _clean_float(r["line_a"], 1),
+            "decimal_odds": _clean_float(r["decimal_odds"], 2),
+            "model_prob": _clean_float(r["model_prob"], 3),
+            "book_prob": _clean_float(r["book_implied_prob"], 3),
+            "ev_pct": _clean_float(r["ev_pct"], 1),
+            "status": str(r["status"]),
+        }
+
+    v21 = ledger[ledger["model_id"] == "v2.1_ensemble"].copy()
+    v21_sorted = (
+        v21.sort_values(["game_date", "ev_pct"], ascending=[False, False])
+        if not v21.empty
+        else v21
+    )
+    bet_history = [_format_bet(r) for _, r in v21_sorted.iterrows()]
+
+    if bet_history:
+        recent_bets = bet_history[:10]
+    else:
+        src = ledger.sort_values(["game_date", "ev_pct"], ascending=[False, False]).head(10)
+        recent_bets = [_format_bet(r) for _, r in src.iterrows()]
 
     # Build chronological cumulative PnL equity curves per model (with date stamps)
     equity_curves: dict[str, list[dict[str, Any]]] = {}
@@ -193,6 +208,7 @@ def build_paper_trading_summary(
     return {
         "by_model": by_model,
         "recent_bets": recent_bets,
+        "bet_history": bet_history,
         "equity_curves": equity_curves,
         "date_range": date_range,
     }
